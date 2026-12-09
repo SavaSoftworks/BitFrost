@@ -20,6 +20,9 @@ const STOP_RETRY_MS = 1000
 const CATCHUP_MAX = 300 // events missed while away; more are counted instead of drawn
 const SPAWN_WAIT_MS = 2000 // longest a first step waits for its spawn hook to fill in its details
 const VISIBLE_INPUT_LIMIT = 32
+const NO_INFO_NOTE = 'BitFrost update: Current helper information is unavailable.'
+const NO_MODELS_NOTE = 'BitFrost subagents changed. No models are currently available.'
+const UNKNOWN_CONTEXT = Symbol('unknown prompt context')
 
 const DEVELOPER_INSTRUCTIONS =
   'You are running as a delegated subagent for another coding agent (Claude Code). ' +
@@ -60,7 +63,15 @@ let socketPath = null
 let sessionCwd = null
 let leaseId = null
 let leaseArgs = null
-let nameTable = null // short model names, added to each prompt
+let nameTable = null
+let modelsNote = NO_MODELS_NOTE
+let healthFacts = null
+let sessionEpoch = 0
+let ensuring = null
+let pluginVersion = null
+let infoText = null
+let infoNote = NO_INFO_NOTE
+let conversationContext = { given: null, lastAnswer: null, pendingReread: false }
 let agentsAt = 0 // when the helper last built its model list
 let syncing = false
 let claudeSession = null
@@ -86,7 +97,49 @@ function tellConfigError($, detail) {
 let toldNewSettings = false
 function tellNewSettings($) {
   toldNewSettings = true
-  $.ui.log('BitFrost has new settings, off until you choose them. To choose them, run bitfrost setup in a terminal.')
+  $.ui.log('BitFrost has new settings, off until you choose them. Run bitfrost setup in a terminal, or ask Claude to set up BitFrost settings.')
+}
+
+const availableRelease = (update) => update?.available ? update.latest ?? null : null
+
+function olderVersion(a, b) {
+  const pa = a.split('.').map(Number)
+  const pb = b.split('.').map(Number)
+  for (let i = 0; i < 3; i++) if ((pa[i] ?? 0) !== (pb[i] ?? 0)) return (pa[i] ?? 0) < (pb[i] ?? 0)
+  return false
+}
+
+function setHealthFacts($, facts) {
+  const prior = healthFacts
+  healthFacts = facts
+  let text = null
+  if (facts) {
+    const { version, helperVersion, command, newSettings, update } = facts
+    const latest = availableRelease(update)
+    if (prior && version === prior.version && helperVersion === prior.helperVersion && command === prior.command &&
+        newSettings === prior.newSettings && latest === availableRelease(prior.update)) return
+
+    text = `BitFrost ${version} (helper ${helperVersion}).`
+    if (command) text += ` Command: ${command}`
+    if (latest) text += `\nNew BitFrost version available: ${latest}. Tell the user once in this conversation and offer to install it with the bitfrost:update skill. Install it only if the user asks.`
+    if (newSettings) text += `\nNew BitFrost settings are off until chosen: ${newSettings}. Offer the bitfrost:update skill to choose them.`
+    if (version !== helperVersion) {
+      text += olderVersion(helperVersion, version)
+        ? `\nThis session runs BitFrost plugin ${version} while older helper ${helperVersion} is still running.`
+        : `\nThis session runs BitFrost plugin ${version} but ${helperVersion} is installed. A new Claude Code session picks it up.`
+    }
+  }
+  if (text === infoText) return
+  infoText = text
+  infoNote = text ? `BitFrost update: ${text}` : NO_INFO_NOTE
+  $.ui.invalidate('prompt.context')
+}
+
+function setDaemonHealth($, version, health) {
+  setHealthFacts($, health ? { version, helperVersion: health.version, command: health.command ?? null,
+    newSettings: health.newSettings?.join(', ') ?? '', update: health.update ?? null } : null)
+  if (health?.configError && !toldConfigError) tellConfigError($, health.configError)
+  if (health?.newSettings?.length && !toldNewSettings) tellNewSettings($)
 }
 
 const stepResult = (e, answer, toolUses, stopReason, usage = null) =>
@@ -123,8 +176,22 @@ async function daemon($, method, path, body) {
   return data
 }
 
-// Start the helper, or replace an idle older one so updates take effect.
-async function ensureDaemon($) {
+// Share startup and wait out any startup from a previous session.
+function ensureDaemon($) {
+  const epoch = sessionEpoch
+  if (ensuring?.epoch === epoch) return ensuring.promise
+  const prior = ensuring?.promise
+  const promise = (async () => {
+    if (prior) await prior.catch(() => {})
+    if (epoch === sessionEpoch) await startDaemon($, epoch)
+  })().finally(() => {
+    if (ensuring?.promise === promise) ensuring = null
+  })
+  ensuring = { epoch, promise }
+  return promise
+}
+
+async function startDaemon($, epoch) {
   if (!socketPath) {
     // Ask the helper for its socket path instead of guessing it.
     const r = await $.process.run([BITFROSTD, 'socket'], { timeoutMs: 10000 })
@@ -134,29 +201,27 @@ async function ensureDaemon($) {
     socketPath = printed
   }
   const version = JSON.parse(await $.fs.read(`${PLUGIN_ROOT}.claude-plugin/plugin.json`)).version
-  let health = null
+  if (epoch !== sessionEpoch) return
+  pluginVersion = version
+  let health = await daemon($, 'GET', '/health').catch(() => null)
+  if (epoch !== sessionEpoch) return
   try {
-    health = await daemon($, 'GET', '/health')
-  } catch {}
-  if (health?.configError && !toldConfigError) tellConfigError($, health.configError)
-  if (health?.newSettings?.length && !toldNewSettings) tellNewSettings($)
-  // A newer helper from another session works for us too.
-  const older = (a, b) => {
-    const pa = a.split('.').map(Number)
-    const pb = b.split('.').map(Number)
-    for (let i = 0; i < 3; i++) if ((pa[i] ?? 0) !== (pb[i] ?? 0)) return (pa[i] ?? 0) < (pb[i] ?? 0)
-    return false
-  }
-  if (health && older(health.version, version) && !health.busy) {
-    try {
-      await daemon($, 'POST', '/shutdown')
-      await $.clock.sleep(300)
-    } catch {}
-    health = null
-  }
-  if (!health) {
-    const r = await $.process.run([BITFROSTD, 'ensure'], { timeoutMs: 20000 })
-    if (r.exitCode !== 0) throw new Error(`bitfrostd ensure failed: ${r.stderr || r.stdout}`)
+    if (health && !health.busy && olderVersion(health.version, version)) {
+      const stopped = await daemon($, 'POST', '/shutdown').then(() => true, () => false)
+      health = null
+      if (stopped) {
+        try {
+          await $.clock.sleep(300)
+        } catch {}
+      }
+    }
+    if (!health) {
+      const r = await $.process.run([BITFROSTD, 'ensure'], { timeoutMs: 20000 })
+      if (r.exitCode !== 0) throw new Error(`bitfrostd ensure failed: ${r.stderr || r.stdout}`)
+      health = await daemon($, 'GET', '/health').catch(() => null)
+    }
+  } finally {
+    if (epoch === sessionEpoch) setDaemonHealth($, version, health)
   }
 }
 
@@ -169,6 +234,19 @@ async function acquireLease($) {
     return
   }
   leaseId = r.leaseId
+}
+
+async function renewLease($, id) {
+  const args = leaseArgs
+  const reply = await daemon($, 'POST', `/leases/${id}`)
+  if (!reply || !args || leaseArgs !== args || leaseId !== id) return reply
+  const helperVersion = reply.version ?? healthFacts?.helperVersion
+  if (pluginVersion && helperVersion) {
+    setHealthFacts($, { version: pluginVersion, helperVersion,
+      command: healthFacts?.command ?? null, newSettings: reply.newSettings?.join(', ') ?? healthFacts?.newSettings ?? '',
+      update: reply.update === undefined ? healthFacts?.update ?? null : reply.update })
+  }
+  return reply
 }
 
 // Registers new or changed models and forgets dropped ones, which agent.offer then hides.
@@ -194,31 +272,42 @@ async function syncAgents($) {
   agentsAt = at
   if (table !== nameTable) {
     nameTable = table
+    modelsNote = table ? `BitFrost subagents changed. Current names:\n${table}` : NO_MODELS_NOTE
     $.ui.invalidate('prompt.context')
   }
   return { found, hint }
 }
 
 // Check in so the helper stays up while this session is open.
-// The reply says when its model list changed, so a long session picks up new models.
+// The reply refreshes helper facts and tells us when to reload models.
 function keepLease($) {
   renewal?.cancel()
+  let reacquiring = false
   renewal = $.clock.every(RENEW_MS, () => {
     // An ended session holds no lease; the next session.start takes a new one.
     const id = leaseId
-    if (!id) return
+    const args = leaseArgs
+    if (!id || !args) return
     void (async () => {
       let renewed
       try {
-        renewed = await daemon($, 'POST', `/leases/${leaseId}`)
-      } catch (err) {
+        renewed = await renewLease($, id)
+      } catch {
+        if (reacquiring || leaseArgs !== args || leaseId !== id) return
         try {
-          if (err.status !== 404) await ensureDaemon($)
-          if (leaseId === id) await acquireLease($)
+          await ensureDaemon($)
+          if (reacquiring || leaseArgs !== args || leaseId !== id) return
+          reacquiring = true
+          try {
+            await acquireLease($)
+          } finally {
+            reacquiring = false
+          }
         } catch {}
         return
       }
-      if (!renewed?.agentsAt || renewed.agentsAt === agentsAt || syncing) return
+      if (!renewed || leaseArgs !== args || leaseId !== id) return
+      if (!renewed.agentsAt || renewed.agentsAt === agentsAt || syncing) return
       syncing = true
       try {
         await syncAgents($)
@@ -906,17 +995,20 @@ const fallbackDef = (name) => ({ name, displayName: name, model: name, aliases: 
 // After a helper restart: start it if needed, renew or replace the lease, rebind the session.
 async function reattach($, st) {
   const path = sessionPath(st, '/attach')
-  try {
-    await daemon($, 'GET', '/health')
-  } catch {
-    await ensureDaemon($)
-  }
+  const epoch = sessionEpoch
+  const health = await daemon($, 'GET', '/health').catch(() => null)
+  if (epoch !== sessionEpoch) throw new Error('The Claude Code session ended.')
+  if (!health) await ensureDaemon($)
+  else if (pluginVersion) setDaemonHealth($, pluginVersion, health)
+  if (epoch !== sessionEpoch) throw new Error('The Claude Code session ended.')
   try {
     if (!leaseId) throw new Error('no lease')
-    await daemon($, 'POST', `/leases/${leaseId}`)
-  } catch {
+    await renewLease($, leaseId)
+  } catch (err) {
+    if (epoch !== sessionEpoch) throw err
     await acquireLease($)
   }
+  if (epoch !== sessionEpoch) throw new Error('The Claude Code session ended.')
   return daemon($, 'POST', path, { leaseId, claudeSession })
 }
 
@@ -1581,10 +1673,15 @@ const TOOL_SPECS = [
   },
 ]
 
-async function registerTools($) {
-  for (const spec of TOOL_SPECS) {
-    const r = await $.tool.register({ name: spec.name, description: spec.description, inputSchema: spec.inputSchema })
-    toolSpecs.set(r?.tool ?? `mcp__bitfrost__${spec.name}`, spec)
+async function registerTools($, epoch) {
+  try {
+    for (const spec of TOOL_SPECS) {
+      const r = await $.tool.register({ name: spec.name, description: spec.description, inputSchema: spec.inputSchema })
+      if (epoch !== sessionEpoch) return
+      toolSpecs.set(r?.tool ?? `mcp__bitfrost__${spec.name}`, spec)
+    }
+  } finally {
+    if (epoch === sessionEpoch) toolsText = toolsHint()
   }
 }
 
@@ -1594,6 +1691,7 @@ const toolsHint = () =>
   `BitFrost subagents: ${toolName('status')} shows what they are doing, ${toolName('messages')} reads their transcripts, ` +
   `${toolName('send')} messages one (interrupt: true restarts its turn with your message, for apps that can't be steered mid-turn), ` +
   `and ${toolName('approve')} answers a paused permission request.`
+let toolsText = toolsHint()
 
 // Who a SendMessage addresses, as one of our agent ids. A name counts only when the engine
 // lists exactly one agent by it; anything unclear is left to the engine.
@@ -1627,13 +1725,44 @@ export async function followEngineMode($, states, e) {
   }
 }
 
+async function changePromptConversation(e, next, reread) {
+  const prior = conversationContext
+  const fresh = reread ? { ...prior, pendingReread: true } : { given: UNKNOWN_CONTEXT, lastAnswer: null, pendingReread: false }
+  conversationContext = fresh
+  let result
+  try {
+    result = await next(e)
+    return result
+  } finally {
+    if ((!result || result.skip !== undefined) && conversationContext === fresh) conversationContext = prior
+  }
+}
+
+function countContextNote(context, note) {
+  let count = 0
+  for (const entry of context) if (entry === note) count++
+  return count
+}
+
 export const register = (on) => {
   on('session.start', async ($, e, next) => {
+    const epoch = ++sessionEpoch
+    const conversation = { given: null, lastAnswer: null, pendingReread: false }
+    conversationContext = conversation
+    renewal?.cancel()
+    renewal = null
+    leaseArgs = null
+    leaseId = null
+    pluginVersion = null
+    setHealthFacts($, null)
+    toolSpecs.clear()
+    toolsText = toolsHint()
     // Stay out of Claude Code sessions that BitFrost itself started.
     if (await $.env.get('BITFROST_INSIDE')) return next(e)
     sessionCwd = e.cwd ?? sessionCwd
     const home = (await $.env.get('HOME')) ?? ''
     const profile = (await $.env.get('CLAUDE_CONFIG_DIR')) ?? `${home}/.claude`
+    if (epoch !== sessionEpoch) return next(e)
     toldConfigError = false
     toldNewSettings = false
     // A new session has none of our agent types yet; stored subagents come back on use.
@@ -1643,51 +1772,121 @@ export const register = (on) => {
     notOurs.clear()
     replayTools = null
     try {
+      const rows = await $.session.messages({ last: 1 }).catch(() => null)
+      if (epoch !== sessionEpoch) return next(e)
+      if (!conversation.given && (!Array.isArray(rows) || rows.length)) conversation.given = UNKNOWN_CONTEXT
       await ensureDaemon($)
-      claudeSession = await $.session.id()
+      if (epoch !== sessionEpoch) return next(e)
+      const session = await $.session.id()
+      if (epoch !== sessionEpoch) return next(e)
+      claudeSession = session
       leaseArgs = { host: 'claude-code', profile, hostSessionId: claudeSession }
       await acquireLease($)
+      if (epoch !== sessionEpoch) return next(e)
       keepLease($)
       const { found, hint } = await syncAgents($)
+      if (epoch !== sessionEpoch) return next(e)
       if (!found.length && hint) $.ui.log(`BitFrost: no models to offer. ${hint}`)
     } catch (err) {
+      if (epoch !== sessionEpoch) return next(e)
       if (err.status === 503 && err.daemonError && !toldConfigError) tellConfigError($, err.daemonError)
       $.ui.log(`bitfrost: no foreign agents this session (${err.message})`, { to: 'debug' })
       return next(e)
     }
     try {
-      await registerTools($)
+      await registerTools($, epoch)
     } catch (err) {
       await debug($, `bitfrost: could not register its tools (${err.message})`)
     }
     return next(e)
   })
 
-  // Tell the model which short name is which subagent.
   on('prompt.context', async ($, e, next) => {
+    const conversation = conversationContext
     const r = await next(e)
-    if (!nameTable) return r
-    const blocks = [...r.blocks.filter((b) => b.name !== 'bitfrostModels' && b.name !== 'bitfrostTools'), { name: 'bitfrostModels', text: nameTable }]
-    // Only once there is a subagent to ask about.
-    if (foreign.size) blocks.push({ name: 'bitfrostTools', text: toolsHint() })
+    const blocks = r.blocks.filter((b) => b.name !== 'bitfrostModels' && b.name !== 'bitfrostTools' && b.name !== 'bitfrostInfo')
+    const includeTools = Boolean(nameTable && foreign.size)
+    const answer = { info: infoText, models: nameTable || null, tools: includeTools }
+    conversation.lastAnswer = answer
+    // An invalidation can rebuild the answer without sending a new copy.
+    if (!conversation.given || conversation.pendingReread) {
+      conversation.given = answer
+      conversation.pendingReread = false
+    }
+    if (!nameTable && !infoText && blocks.length === r.blocks.length) return r
+    if (nameTable) blocks.push({ name: 'bitfrostModels', text: nameTable })
+    if (infoText) blocks.push({ name: 'bitfrostInfo', text: infoText })
+    if (includeTools) blocks.push({ name: 'bitfrostTools', text: toolsText })
     return { ...r, blocks }
   })
 
+  // The engine sends custom context blocks once. Carry later changes with the prompt.
+  on('prompt.submit', async ($, e, next) => {
+    const conversation = conversationContext
+    if (conversation.pendingReread) {
+      conversation.given = conversation.lastAnswer ?? UNKNOWN_CONTEXT
+      conversation.pendingReread = false
+    }
+    const prior = conversation.given
+    if (!prior) return next(e)
+    const unknown = prior === UNKNOWN_CONTEXT
+    const models = nameTable || null
+    const infoChanged = unknown || infoText !== prior.info
+    const modelsChanged = unknown ? Boolean(models) : models !== prior.models
+    const addTools = Boolean(models && foreign.size && (unknown || !prior.tools))
+    if (!infoChanged && !modelsChanged && !addTools) return next(e)
+
+    let note = infoChanged ? infoNote : ''
+    if (modelsChanged) note = note ? `${note}\n\n${modelsNote}` : modelsNote
+    if (addTools) note = note ? `${note}\n\n${toolsText}` : toolsText
+    let input
+    let before
+    try {
+      const context = e.context ?? []
+      before = countContextNote(context, note)
+      input = { ...e, context: [...context, note] }
+    } catch {
+      return next(e)
+    }
+
+    const info = infoText
+    const result = await next(input)
+    if (Array.isArray(result?.context) && countContextNote(result.context, note) > before) {
+      const given = conversation.given === UNKNOWN_CONTEXT ? null : conversation.given
+      conversation.given = {
+        info: infoChanged ? info : given?.info ?? null,
+        models: modelsChanged ? models : given?.models ?? null,
+        tools: addTools || Boolean(given?.tools),
+      }
+    }
+    return result
+  })
+
+  on('session.load', ($, e, next) => changePromptConversation(e, next, e.id === undefined && e.messages?.length === 0))
+
   on('session.end', async ($, e, next) => {
-    for (const [agentId, st] of foreign) await saveRecord($, agentId, st, true)
-    receipts.length = 0
+    const epoch = ++sessionEpoch
+    // session.load owns the context transition for an in-process swap.
+    if (e.reason !== 'clear' && e.reason !== 'resume') conversationContext = { given: null, lastAnswer: null, pendingReread: false }
     renewal?.cancel()
     renewal = null
     leaseArgs = null
-    if (leaseId) {
+    const id = leaseId
+    leaseId = null
+    pluginVersion = null
+    setHealthFacts($, null)
+    for (const [agentId, st] of foreign) await saveRecord($, agentId, st, true)
+    if (id) {
       try {
-        await daemon($, 'DELETE', `/leases/${leaseId}`)
+        await daemon($, 'DELETE', `/leases/${id}`)
       } catch {}
-      leaseId = null
     }
+    if (epoch !== sessionEpoch) return next(e)
+    receipts.length = 0
     foreign.clear()
     agents.clear()
     nameTable = null
+    modelsNote = NO_MODELS_NOTE
     agentsAt = 0
     return next(e)
   })
@@ -1781,6 +1980,7 @@ export const register = (on) => {
   // Skip compaction: the other app compacts its own context, and Claude Code's
   // attempt would call Anthropic with a foreign model id and kill the subagent.
   on('session.compact', async ($, e, next) => {
+    if (!e.agentId && e.trigger !== 'precompute') return changePromptConversation(e, next, true)
     const st = await stateOf($, e.agentId)
     if (!st) return next(e)
     $.ui.log(`bitfrost: skipped compacting ${st.def.name} (${e.trigger})`, { to: 'debug' })

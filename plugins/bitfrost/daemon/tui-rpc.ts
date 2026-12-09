@@ -17,9 +17,9 @@ import { CONFIG, VERSION, loadConfig } from './config.ts'
 import { call, start } from './client.ts'
 import { EditError, edit, getPath, readRaw, revision, setModel, setPath, setProvider, type Raw } from './configedit.ts'
 import { FEATURES, availableFeatures, optionsFor, pendingFeatures, shows, type Option, type When } from './features.ts'
-import { settingsPlan } from './settings-plan.ts'
+import { configureSettings, settingsPlan } from './settings-plan.ts'
 import { PROVIDERS } from './providers/index.ts'
-import { FETCH_MS, latestVersion, newer } from './update.ts'
+import { FETCH_MS, RELEASES, checkRelease, localTarball, localVersion } from './update.ts'
 import { summarize } from './usage.ts'
 import { dayOf } from './store.ts'
 
@@ -30,11 +30,6 @@ const STATS_MS = 3000
 const SUBAGENTS_MS = 2000
 // How long settings.get waits for app detection before answering without it.
 const FOUND_WAIT_MS = 300
-const REPO = process.env.BITFROST_REPO || 'SavaSoftworks/BitFrost'
-// A local tarball to update from, for testing, and the version its name says it holds.
-const localTarball = () => process.env.BITFROST_UPDATE_FROM || null
-const localVersion = (file: string) => path.basename(file).match(/^bitfrost-(\d+(?:\.\d+)*)\.tar\.gz$/)?.[1] ?? null
-const RELEASES = `https://github.com/${REPO}`
 
 // What install.sh prints, step by step, for a simulated update.
 const INSTALL_STEPS = (version: string) => {
@@ -318,19 +313,7 @@ export async function serveRpc(opts: { input?: Readable; output?: Writable; file
     },
     'status.get': async () => (await ask('/status')),
     // The same check as bitfrost update. BITFROST_PRETEND_VERSION tries it as an older install.
-    'update.check': async () => {
-      const current = process.env.BITFROST_PRETEND_VERSION || VERSION
-      try {
-        // Updating from a local tarball offers that tarball, without asking GitHub.
-        const local = localTarball()
-        const fromFile = local ? localVersion(local) : null
-        if (local && !fromFile) throw new Error(`BITFROST_UPDATE_FROM must name a bitfrost-<version>.tar.gz: ${local}`)
-        const latest = fromFile ?? (await (opts.latest ?? (() => latestVersion(RELEASES)))())
-        return { current, latest, available: newer(latest, current), error: null }
-      } catch (e) {
-        return { current, latest: null, available: false, error: (e as Error).message }
-      }
-    },
+    'update.check': () => checkRelease(opts.latest),
     // Installs the version through its own install.sh; its steps arrive as update.step, then update.finished.
     // BITFROST_SIMULATE_UPDATE only shows the steps, and BITFROST_UPDATE_FROM installs a local tarball.
     'update.run': (p) => {
@@ -398,14 +381,9 @@ export async function serveRpc(opts: { input?: Readable; output?: Writable; file
     },
     'settings.configure': async (p) => {
       if (typeof p?.revision !== 'string') throw new RpcError('bad_request', 'settings.configure needs a revision')
-      if (p.revision !== revision(file)) throw new EditError('conflict', 'Config changed; reopen Configure new settings')
-      const raw = readRaw(file)
-      if (typeof raw === 'string') throw new RpcError('config_invalid', `${file} is invalid: ${raw}`)
-      const plan = await settingsPlan(raw, p?.answers, true)
-      return change(p.revision, (current) => {
-        Object.assign(current, plan.answers)
-        current.settingsUpToDate = pendingFeatures(current).length === 0
-      })
+      const { revision, warnings } = await configureSettings(file, p.revision, p.answers)
+      known = revision
+      return { ok: true, revision, warnings }
     },
     'settings.get': async () => {
       const raw = readRaw(file)

@@ -42,6 +42,7 @@
 // POST /zcode/hook: ZCode bridge call.
 import http from 'node:http'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { call, get, health, start } from './client.ts'
@@ -56,10 +57,11 @@ import type { Provider, ProviderFactory } from './provider.ts'
 import { PROVIDERS } from './providers/index.ts'
 import { selftest, selftestAll } from './selftest.ts'
 import { update } from './update.ts'
+import { startUpdateCheck } from './update-check.ts'
 import { uninstall } from './uninstall.ts'
 import { migrateDatabase } from './migrate.ts'
 import { AUTO_MODE_METHODS, FEATURES, findFeature } from './features.ts'
-import { setupFeatures } from './settings.ts'
+import { setupFeatures, setupJson } from './settings.ts'
 
 const MAX_WAIT_MS = 30_000
 const GRACE_MS = 45_000 // Wait after the last lease ends.
@@ -135,7 +137,19 @@ function serve() {
   // Keep the last valid config while edits are invalid; refuse new leases.
   let lastGood: Config | null = null
   let lastProblems = ''
-  const readConfig = (): Config => {
+  let currentConfig: Config
+  let currentConfigKey: string
+  let configStat: fs.BigIntStats | null | undefined
+  let releaseCheck: ReturnType<typeof startUpdateCheck> | undefined
+  const updatesEnabled = (config: Config) => !config.error && config.updateCheck
+  const refreshConfig = (): Config => {
+    let stat: fs.BigIntStats | null | undefined
+    // Stat follows the config symlink to its current target.
+    try { stat = fs.statSync(CONFIG, { bigint: true, throwIfNoEntry: false }) ?? null } catch {}
+    if (stat !== undefined && (stat === configStat || (stat && configStat && stat.dev === configStat.dev &&
+      stat.ino === configStat.ino && stat.size === configStat.size && stat.mtimeNs === configStat.mtimeNs &&
+      stat.ctimeNs === configStat.ctimeNs))) return currentConfig
+
     const c = loadConfig()
     const problems = [c.error, ...c.warnings].filter(Boolean).join('\n')
     if (problems !== lastProblems) {
@@ -144,9 +158,28 @@ function serve() {
       if (!problems) log(`config: ${CONFIG} is fine again`)
       lastProblems = problems
     }
-    if (!c.error) return (lastGood = c)
-    return { ...(lastGood ?? c), error: c.error, warnings: c.warnings, autoMode: c.autoMode }
+    const wasEnabled = currentConfig && updatesEnabled(currentConfig)
+    if (!c.error) lastGood = c
+    currentConfig = c.error ? { ...(lastGood ?? c), error: c.error, warnings: c.warnings, autoMode: c.autoMode, updateCheck: lastGood?.updateCheck ?? false } : c
+    currentConfigKey = configKey(currentConfig)
+    configStat = stat
+    if (wasEnabled !== updatesEnabled(currentConfig)) releaseCheck?.checkSoon()
+    return currentConfig
   }
+
+  const commandPath = path.resolve(process.env.XDG_DATA_HOME || `${process.env.HOME ?? os.homedir()}/.local/share`, 'bitfrost', 'current', 'plugins', 'bitfrost', 'bin', 'bitfrostd')
+  const installedCommand = () => {
+    try {
+      if (!fs.statSync(commandPath, { throwIfNoEntry: false })?.isFile()) return null
+      fs.accessSync(commandPath, fs.constants.X_OK)
+      return commandPath
+    } catch { return null }
+  }
+  let command = installedCommand()
+  // Test processes need an explicit release source before checking.
+  const canCheckUpdates = process.env.BITFROST_NO_UPDATE_CHECK !== '1' && (!process.env.NODE_TEST_CONTEXT || !!process.env.BITFROST_RELEASES_URL)
+  if (canCheckUpdates) releaseCheck = startUpdateCheck({ file: path.join(DATA_DIR, 'update-check.json'), enabled: () => updatesEnabled(refreshConfig()) })
+  const updateStatus = () => releaseCheck && updatesEnabled(currentConfig) ? releaseCheck.status() : null
 
   const store = new Store(path.join(DATA_DIR, 'bitfrost.db'), log, true)
   ownProcesses(path.join(DATA_DIR, 'bitfrost.db'))
@@ -196,8 +229,8 @@ function serve() {
     if (session && !recovered.has(row.id)) closeRecovered(session)
   }
   store.forgetProcesses()
-  store.retain(readConfig().retention)
-  const retentionTimer = setInterval(() => { store.retain(readConfig().retention); table.retainCache(store) }, 24 * 60 * 60_000)
+  store.retain(refreshConfig().retention)
+  const retentionTimer = setInterval(() => { store.retain(refreshConfig().retention); table.retainCache(store) }, 24 * 60 * 60_000)
   retentionTimer.unref()
 
   const busy = (id: string) => table.running().some((s) => s.info.harness === id)
@@ -247,13 +280,15 @@ function serve() {
   let syncing: Promise<Config> | null = null
   const syncProviders = () => syncing ??= (async () => {
     for (;;) {
-      const config = readConfig()
+      const config = refreshConfig()
+      const key = currentConfigKey
       await Promise.all(PROVIDERS.filter((f) => {
         const { models, disabled, ...entry } = config.providers[f.id] ?? {}
         const current = providers.get(f.id)
         return (entry.enabled ?? !f.optIn) && (!current || providerConfigs.get(f.id) !== JSON.stringify(entry) || updated(current))
       }).map((f) => detect(f, config, true)))
-      if (configKey(config) !== configKey(readConfig())) continue
+      refreshConfig()
+      if (key !== currentConfigKey) continue
       deferred = false
       for (const f of PROVIDERS) {
         const entry = config.providers[f.id] ?? {}
@@ -403,7 +438,11 @@ function serve() {
     return { provider: id, at: lastModelsAt.get(id) ?? 0, pending: listing.has(id), error: lastErrors.get(id) ?? null, models }
   }
 
-  const registryStale = () => !registry || Date.now() - registry.at > REGISTRY_TTL_MS || registry.configKey !== configKey(readConfig())
+  const registryStale = (fresh = true) => {
+    if (!registry || Date.now() - registry.at > REGISTRY_TTL_MS) return true
+    if (fresh) refreshConfig()
+    return registry.configKey !== currentConfigKey
+  }
 
 
   const json = (res: http.ServerResponse, status: number, body: unknown) => {
@@ -437,7 +476,7 @@ function serve() {
 
   const status = () => {
     const now = Date.now()
-    const config = readConfig()
+    const config = refreshConfig()
     return {
       version: VERSION,
       pid: process.pid,
@@ -458,9 +497,9 @@ function serve() {
     const waitMs = Math.min(Number(url.searchParams.get('waitMs') ?? 0) || 0, MAX_WAIT_MS)
     try {
       if (req.method === 'GET' && url.pathname === '/health') {
-        const config = readConfig()
+        const config = refreshConfig()
         // Turn handback off while the config is invalid.
-        return json(res, 200, { ok: true, pid: process.pid, version: VERSION, store: { degraded: store.degraded, error: store.error }, busy: table.running().length > 0, configError: config.error, handback: config.error ? null : config.handback ?? null, autoMode: config.autoMode, newSettings: config.newSettings ?? [] })
+        return json(res, 200, { ok: true, pid: process.pid, version: VERSION, store: { degraded: store.degraded, error: store.error }, busy: table.running().length > 0, configError: config.error, handback: config.error ? null : config.handback ?? null, autoMode: config.autoMode, newSettings: config.newSettings ?? [], update: updateStatus(), command })
       }
       if (req.method === 'GET' && url.pathname === '/status') return json(res, 200, status())
       if (req.method === 'POST' && url.pathname === '/shutdown') {
@@ -473,7 +512,7 @@ function serve() {
       if (parts[0] === 'leases') {
         if (req.method === 'POST' && !parts[1]) {
           const body = await readBody(req)
-          const config = readConfig()
+          const config = refreshConfig()
           if (config.error) return json(res, 503, { error: config.error })
           const profile = canonical(String(body.profile ?? ''))
           if (!config.allowedProfiles.includes(profile)) {
@@ -488,10 +527,15 @@ function serve() {
         }
         if (!parts[1] || !table.leases.has(parts[1])) return json(res, 404, { error: 'no such lease' })
         if (req.method === 'POST') {
+          const config = refreshConfig()
           table.renew(parts[1])
           // Keep an open session's model list fresh. A deferred list waits for GET /agents.
-          if (registry?.configKey && registryStale()) discover().catch((e) => log(`discovery: ${(e as Error).message}`))
-          return json(res, 200, { ok: true, agentsAt: registry?.at ?? 0 })
+          if (registry?.configKey && !discovering && registryStale(false)) {
+            setImmediate(() => {
+              if (!shuttingDown && registryStale(false)) void discover().catch((e) => log(`discovery: ${(e as Error).message}`))
+            }).unref()
+          }
+          return json(res, 200, { ok: true, agentsAt: registry?.at ?? 0, update: updateStatus(), version: VERSION, newSettings: config.newSettings ?? [] })
         }
         if (req.method === 'DELETE') {
           table.release(parts[1])
@@ -733,6 +777,8 @@ function serve() {
 
   setInterval(() => {
     const now = Date.now()
+    refreshConfig()
+    command = installedCommand()
     table.tick()
     leasesChanged()
     for (const s of table.running()) {
@@ -750,6 +796,7 @@ function serve() {
   async function shutdown() {
     if (shuttingDown) return
     shuttingDown = true
+    releaseCheck?.stop()
     try {
       server.close()
       log('shutdown: stopping agents')
@@ -845,6 +892,8 @@ usage: bitfrost <command>
     [--keep-history]        with --yes, keep subagent history and usage stats
   config                    open the config screen (also a bare bitfrost on a terminal)
   setup                     choose settings you haven't chosen yet
+  setup --plan [--answers <json|->]  list pending settings as JSON
+  setup --apply --revision <rev> --answers <json|->  save pending settings from JSON
   setup <setting>           choose a setting again (${FEATURES.map((f) => f.id).join(', ')})
   setup <app>               one-time setup for an app (${PROVIDERS.filter((p) => p.setup).map((p) => p.id).join(', ')})
   selftest <app> [model]    check that an app works with BitFrost
@@ -866,6 +915,9 @@ else if (mode === 'config') {
 }
 else if (mode === 'tui-rpc') await (await import('./tui-rpc.ts')).serveRpc()
 else if (mode === 'version' || mode === '--version' || mode === '-v') console.log(VERSION)
+else if (mode === 'setup' && (process.argv[3] === '--plan' || process.argv[3] === '--apply')) {
+  process.exitCode = await setupJson(process.argv[3], process.argv.slice(4))
+}
 else if (mode === 'setup') await setup(process.argv[3])
 else if (mode === 'zcode-setup') await setup('zcode')
 else if (mode === 'ensure') await ensure()

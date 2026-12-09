@@ -51,6 +51,7 @@ export type Config = {
   providers: Record<string, any>
   error: string | null
   warnings: string[]
+  updateCheck: boolean
   retention?: { eventsDays: number; messagesDays: number }
   // The Claude model that writes the handback step, or null when it's off.
   handback?: { model: string; effort: string | null } | null
@@ -81,6 +82,7 @@ export function loadConfig(file = CONFIG): Config {
   return {
     allowedProfiles: (cfg.allowedProfiles ?? ['~/.claude']).map(canonical),
     providers,
+    updateCheck: cfg.updateCheck ?? true,
     retention: { eventsDays: cfg.retention?.eventsDays ?? 30, messagesDays: cfg.retention?.messagesDays ?? 180 },
     handback: cfg.handback?.enabled === true && cfg.handback.model ? { model: claudeModelId(cfg.handback.model), effort: cfg.handback.effort ?? null } : null,
     autoMode: {
@@ -96,7 +98,7 @@ export function loadConfig(file = CONFIG): Config {
   }
 }
 
-const TOP_KEYS = new Set(['allowedProfiles', 'providers', 'codexBin', 'zcodeDir', 'retention', 'settingsUpToDate', ...FEATURES.map((f) => f.key)])
+const TOP_KEYS = new Set(['allowedProfiles', 'providers', 'codexBin', 'zcodeDir', 'retention', 'settingsUpToDate', 'updateCheck', ...FEATURES.map((f) => f.key)])
 const isObject = (v: unknown) => typeof v === 'object' && v !== null && !Array.isArray(v)
 const isStrings = (v: unknown) => Array.isArray(v) && v.every((x) => typeof x === 'string')
 
@@ -106,6 +108,7 @@ export function validateConfig(cfg: unknown, known: string[] = PROVIDERS.map((p)
   if (!isObject(cfg)) return { errors: ['it must be a JSON object'], warnings }
   const c = cfg as Record<string, any>
   if ('settingsUpToDate' in c && typeof c.settingsUpToDate !== 'boolean') errors.push('settingsUpToDate must be a boolean')
+  if ('updateCheck' in c && typeof c.updateCheck !== 'boolean') errors.push('updateCheck must be a boolean')
   for (const key of Object.keys(c)) if (!TOP_KEYS.has(key)) warnings.push(`unknown key ${key}`)
   if ('allowedProfiles' in c && !isStrings(c.allowedProfiles)) errors.push('allowedProfiles must be a list of strings')
   for (const key of ['codexBin', 'zcodeDir']) if (key in c && typeof c[key] !== 'string') errors.push(`${key} must be a string`)

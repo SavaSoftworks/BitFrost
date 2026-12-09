@@ -16,6 +16,8 @@ import path from 'node:path'
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { pendingFeatures } from '../features.ts'
+import { FIRST_CHECK_MS } from '../update-check.ts'
+import { VERSION } from '../version.ts'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const DAEMON = path.join(HERE, '..', 'bitfrostd.ts')
@@ -28,9 +30,24 @@ const profile = path.join(root, 'profile')
 const work = path.join(root, 'work')
 const sentLog = path.join(root, 'codex-sent.jsonl')
 const socket = path.join(runDir, 'bitfrostd.sock')
+const command = path.join(root, 'data', 'bitfrost', 'current', 'plugins', 'bitfrost', 'bin', 'bitfrostd')
 const autoModeDefaults = { method: 'review', model: 'claude-sonnet-5-5', effort: 'low' }
 let daemon: ChildProcess | null = null
 let leaseId = ''
+let releaseRequests = 0
+let gatedReleaseRequests = 0
+let finishRelease: (() => void) | undefined
+const releaseServer = http.createServer((req, res) => {
+  const finish = () => { res.writeHead(302, { location: '/releases/tag/v0.9.2' }).end() }
+  if (req.method === 'HEAD' && req.url === '/gated/releases/latest') {
+    gatedReleaseRequests++
+    return finish()
+  }
+  if (req.method !== 'HEAD' || req.url !== '/releases/latest') return res.writeHead(404).end()
+  releaseRequests++
+  if (releaseRequests === 1) finishRelease = finish
+  else finish()
+})
 
 const goodConfig = (codex: Record<string, unknown> = {}) => ({
   allowedProfiles: [profile],
@@ -60,11 +77,11 @@ function oversized(urlPath: string): Promise<number> {
   })
 }
 
-function call(method: string, urlPath: string, body?: unknown, headers: Record<string, string> = {}): Promise<Reply> {
+function call(method: string, urlPath: string, body?: unknown, headers: Record<string, string> = {}, socketPath = socket): Promise<Reply> {
   return new Promise((resolve, reject) => {
     const payload = body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body)
     // No pooled connections: one may still point at a helper that has exited.
-    const req = http.request({ socketPath: socket, path: urlPath, method, agent: false, headers: { 'content-type': 'application/json', ...headers } }, (res) => {
+    const req = http.request({ socketPath, path: urlPath, method, agent: false, headers: { 'content-type': 'application/json', ...headers } }, (res) => {
       let data = ''
       res.setEncoding('utf8')
       res.on('data', (c) => (data += c))
@@ -114,6 +131,7 @@ async function startSession(lease: string, extra: Record<string, unknown> = {}):
 }
 
 function daemonEnv(): NodeJS.ProcessEnv {
+  const address = releaseServer.address() as net.AddressInfo
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     BITFROST_RUNTIME_DIR: runDir,
@@ -122,14 +140,19 @@ function daemonEnv(): NodeJS.ProcessEnv {
     XDG_CACHE_HOME: path.join(root, 'cache'),
     XDG_DATA_HOME: path.join(root, 'data'),
     BITFROST_TEST_LOG: sentLog,
+    BITFROST_RELEASES_URL: `http://127.0.0.1:${address.port}`,
+    BITFROST_NO_UPDATE_CHECK: '0',
+    BITFROST_PRETEND_VERSION: '0.9.0',
   }
-  for (const key of ['BITFROST_CODEX_BIN', 'BITFROST_ZCODE_DIR', 'BITFROST_RECORD_DIR', 'XDG_RUNTIME_DIR']) delete env[key]
+  for (const key of ['BITFROST_CODEX_BIN', 'BITFROST_ZCODE_DIR', 'BITFROST_RECORD_DIR', 'BITFROST_UPDATE_FROM', 'XDG_RUNTIME_DIR']) delete env[key]
   return env
 }
 
 before(async () => {
-  for (const dir of [path.dirname(configFile), profile, work]) fs.mkdirSync(dir, { recursive: true })
-  writeConfig(goodConfig())
+  for (const dir of [path.dirname(configFile), path.dirname(command), profile, work]) fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(command, '', { mode: 0o755 })
+  writeConfig({ ...goodConfig(), updateCheck: false })
+  await new Promise<void>((resolve, reject) => releaseServer.once('error', reject).listen(0, '127.0.0.1', resolve))
   daemon = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', DAEMON, 'serve'], { env: daemonEnv(), stdio: ['ignore', 'ignore', 'pipe'] })
   let stderr = ''
   daemon.stderr!.on('data', (d) => (stderr += d))
@@ -141,6 +164,8 @@ before(async () => {
 })
 
 after(async () => {
+  releaseServer.closeAllConnections()
+  releaseServer.close()
   if (daemon && daemon.exitCode === null) {
     const exited = new Promise((r) => daemon!.once('exit', r))
     daemon.kill('SIGTERM')
@@ -157,6 +182,71 @@ test('health answers, with no config error', async () => {
   assert.strictEqual(r.body.configError, null)
   assert.strictEqual(r.body.busy, false)
   assert.deepStrictEqual(r.body.autoMode, autoModeDefaults)
+  assert.equal(r.body.command, command)
+})
+
+test('a disabled startup skips fetches and enabling checks promptly leaves health responsive', { timeout: 10_000 }, async () => {
+  const lease = await newLease('updates')
+  try {
+    await sleep(FIRST_CHECK_MS + 100)
+    assert.equal(releaseRequests, 0)
+    assert.equal((await call('GET', '/health')).body.update, null)
+    assert.equal((await call('POST', `/leases/${lease}`)).body.update, null)
+    writeConfig('{"updateCheck":')
+    assert.equal((await call('GET', '/health')).body.update, null)
+
+    writeConfig(goodConfig())
+    const unchecked = { current: '0.9.0', latest: null, available: false, checkedAt: null, error: null }
+    assert.deepEqual((await call('GET', '/health')).body.update, unchecked)
+    const finish = await until('the release HEAD request', async () => finishRelease, FIRST_CHECK_MS + 1000)
+    try {
+      assert.deepEqual((await call('GET', '/health')).body.update, unchecked)
+    } finally {
+      finish()
+    }
+    const health = await until('the release result', async () => {
+      const { body } = await call('GET', '/health')
+      return body.update?.checkedAt ? body : null
+    })
+    assert.deepEqual(health.update, { current: '0.9.0', latest: '0.9.2', available: true, checkedAt: health.update.checkedAt, error: null })
+    const { body: renewal } = await call('POST', `/leases/${lease}`)
+    assert.deepEqual(renewal, { ok: true, agentsAt: renewal.agentsAt, update: health.update, version: VERSION, newSettings: health.newSettings })
+    assert.deepEqual(renewal.newSettings, pendingFeatures({}).map((f) => f.id))
+
+    writeConfig({ ...goodConfig(), handback: { enabled: false }, autoMode: {} })
+    assert.deepEqual((await call('POST', `/leases/${lease}`)).body.newSettings, [])
+  } finally {
+    writeConfig(goodConfig())
+    await call('DELETE', `/leases/${lease}`)
+  }
+})
+
+test('the explicit update gate prevents any fetch even with a local release source', async (t) => {
+  const gatedRun = path.join(root, 'gated-run')
+  const env = daemonEnv()
+  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', DAEMON, 'serve'], { stdio: 'ignore', env: {
+    ...env,
+    BITFROST_RUNTIME_DIR: gatedRun,
+    BITFROST_DATA_DIR: path.join(root, 'gated-data'),
+    XDG_CACHE_HOME: path.join(root, 'gated-cache'),
+    BITFROST_RELEASES_URL: `${env.BITFROST_RELEASES_URL}/gated`,
+    BITFROST_NO_UPDATE_CHECK: '1',
+  } })
+  t.after(async () => {
+    if (child.exitCode !== null || child.signalCode) return
+    const exited = new Promise((resolve) => child.once('exit', resolve))
+    child.kill('SIGTERM')
+    const timer = setTimeout(() => child.kill('SIGKILL'), 3000).unref()
+    await exited
+    clearTimeout(timer)
+  })
+  const gatedCall = (method: string, route: string, body?: unknown) => call(method, route, body, {}, path.join(gatedRun, 'bitfrostd.sock'))
+  const health = await until('the gated helper to answer', async () => (await gatedCall('GET', '/health')).body)
+  assert.equal(health.update, null)
+  const { body: { leaseId } } = await gatedCall('POST', '/leases', { host: 'test', profile, hostSessionId: 'gated' })
+  assert.equal((await gatedCall('POST', `/leases/${leaseId}`)).body.update, null)
+  await sleep(FIRST_CHECK_MS + 100)
+  assert.equal(gatedReleaseRequests, 0)
 })
 
 test('a lease is given only to an allowed profile', async () => {
@@ -431,6 +521,7 @@ test('/health reports handback and Auto mode and uses defaults while the config 
   writeConfig('{"handback": ')
   const broken = (await call('GET', '/health')).body
   assert.ok(broken.configError)
+  assert.strictEqual(broken.update, null)
   assert.strictEqual(broken.handback, null)
   assert.deepStrictEqual(broken.autoMode, autoModeDefaults)
   writeConfig({ ...goodConfig(), autoMode: { method: 'orchestrator' } })
@@ -440,6 +531,28 @@ test('/health reports handback and Auto mode and uses defaults while the config 
   assert.strictEqual(unset.handback, null)
   assert.deepStrictEqual(unset.autoMode, autoModeDefaults)
   assert.deepStrictEqual(unset.newSettings, pendingFeatures({}).map((f) => f.id))
+})
+
+test('health immediately sees config replacement, a symlink target edit and file removal', async () => {
+  const target = `${configFile}.target`
+  const link = `${configFile}.next`
+  try {
+    fs.writeFileSync(target, JSON.stringify({ ...goodConfig(), updateCheck: false, autoMode: {} }))
+    fs.symlinkSync(target, link)
+    fs.renameSync(link, configFile)
+    const { body: replaced } = await call('GET', '/health')
+    assert.equal(replaced.update, null)
+    assert.deepEqual(replaced.newSettings, pendingFeatures({ autoMode: {} }).map((f) => f.id))
+
+    writeConfig(JSON.stringify({ ...goodConfig(), handback: { enabled: false }, autoMode: {} }))
+    assert.deepEqual((await call('GET', '/health')).body.newSettings, [])
+
+    fs.unlinkSync(configFile)
+    assert.deepEqual((await call('GET', '/health')).body.newSettings, pendingFeatures({}).map((f) => f.id))
+  } finally {
+    fs.rmSync(configFile, { force: true })
+    writeConfig(goodConfig())
+  }
 })
 test('bad request bodies get 400, and oversized ones 413', async () => {
   const bad = await call('POST', '/leases', '{not json')
@@ -588,12 +701,21 @@ test('/subagents pages earlier subagents newest first, watches only given rows, 
 
 // Last: it replaces the helper this file started with one of its own.
 test('restart replaces an idle helper with a new one', async () => {
-  const before = (await call('GET', '/health')).body.pid
-  const r = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', DAEMON, 'restart'], { env: daemonEnv(), encoding: 'utf8', timeout: 20_000 })
+  const before = (await call('GET', '/health')).body
+  fs.chmodSync(command, 0o644)
+  const restartedAt = Date.now()
+  const env = { ...daemonEnv(), BITFROST_PRETEND_VERSION: '1.0.0' }
+  const r = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', DAEMON, 'restart'], { env, encoding: 'utf8', timeout: 20_000 })
   assert.strictEqual(r.status, 0, r.stderr)
   assert.match(r.stdout, /restarted, pid \d+/)
-  const after = (await call('GET', '/health')).body.pid
-  assert.notStrictEqual(after, before)
+  const after = await until('the restarted helper to load the release cache', async () => {
+    const body = (await call('GET', '/health')).body
+    return body.update?.checkedAt ? body : null
+  })
+  assert.notStrictEqual(after.pid, before.pid)
+  assert.ok(after.update.checkedAt <= restartedAt)
+  assert.deepEqual(after.update, { ...before.update, current: '1.0.0', available: false, checkedAt: after.update.checkedAt })
+  assert.equal(after.command, null)
   await until('the old helper to exit', async () => daemon!.exitCode !== null)
   await call('POST', '/shutdown')
 })
