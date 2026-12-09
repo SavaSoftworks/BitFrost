@@ -15,7 +15,8 @@ import { spawnSync } from 'node:child_process'
 import { configKey, loadConfig, takeLock, validateConfig } from '../config.ts'
 import { buildAgents, describe } from '../registry.ts'
 import { pendingFeatures } from '../features.ts'
-const demos = pendingFeatures({ handback: {} }).map((f) => f.id)
+const otherSettings = pendingFeatures({ handback: {} }).map((f) => f.id)
+const autoModeDefaults = { method: 'review', model: 'claude-sonnet-5-5', effort: 'low' } as const
 
 const KNOWN = ['codex', 'zcode', 'opencode']
 
@@ -89,7 +90,7 @@ test('loadConfig: a missing file is the defaults, a broken one an error naming t
 })
 
 test('configKey follows the providers part of the config only', () => {
-  const base = { allowedProfiles: [], providers: { codex: { enabled: true } }, error: null, warnings: [] }
+  const base = { allowedProfiles: [], providers: { codex: { enabled: true } }, autoMode: autoModeDefaults, error: null, warnings: [] }
   assert.strictEqual(configKey(base), configKey({ ...base, allowedProfiles: ['/elsewhere'] }))
   assert.notStrictEqual(configKey(base), configKey({ ...base, providers: { codex: { enabled: true, models: ['gpt-*'] } } }))
 })
@@ -196,8 +197,8 @@ test('handback rejects invalid objects, enabled/model types, missing enabled mod
 test('loadConfig resolves each handback family, passes custom ids through, and normalizes effort', (t) => {
   const file = path.join(tempDir(t), 'config.json')
   const models = [
-    ['haiku', 'claude-haiku-4-5-20251001'], ['sonnet', 'claude-sonnet-5-5'],
-    ['opus', 'claude-opus-5-5'], ['fable', 'claude-fable-5-1'],
+    ['haiku', 'claude-haiku-5-5'], ['sonnet', 'claude-sonnet-5-5'],
+    ['opus', 'claude-opus-5-5'], ['fable', 'claude-fable-5-2'],
     ['custom-model-id', 'custom-model-id'], ['claude-sonnet-5-5', 'claude-sonnet-5-5'],
   ]
   for (const [model, resolved] of models) {
@@ -206,7 +207,7 @@ test('loadConfig resolves each handback family, passes custom ids through, and n
     assert.equal(cfg.error, null)
     assert.deepEqual(cfg.warnings, [])
     assert.deepEqual(cfg.handback, { model: resolved, effort: 'low' })
-    assert.deepEqual(cfg.newSettings, demos)
+    assert.deepEqual(cfg.newSettings, otherSettings)
   }
   for (const effort of [undefined, null, 'medium', 'high', 'xhigh', 'max']) {
     fs.writeFileSync(file, JSON.stringify({ handback: { enabled: true, model: 'sonnet', effort } }))
@@ -216,14 +217,14 @@ test('loadConfig resolves each handback family, passes custom ids through, and n
 
 test('loadConfig reports pending handback only when its key is missing and config is valid', (t) => {
   const file = path.join(tempDir(t), 'config.json')
-  assert.deepEqual(loadConfig(file).newSettings, ['handback', ...demos])
+  assert.deepEqual(loadConfig(file).newSettings, ['handback', ...otherSettings])
   assert.equal(loadConfig(file).handback, null)
   for (const handback of [undefined, {}, { enabled: false }, { enabled: false, model: 'opus', effort: 'max' }]) {
     fs.writeFileSync(file, JSON.stringify({ handback }))
     const cfg = loadConfig(file)
     assert.equal(cfg.error, null)
     assert.equal(cfg.handback, null)
-    assert.deepEqual(cfg.newSettings, handback === undefined ? ['handback', ...demos] : demos)
+    assert.deepEqual(cfg.newSettings, handback === undefined ? ['handback', ...otherSettings] : otherSettings)
   }
   for (const invalid of ['{"handback":', '{"handback":{"enabled":true}}', '{"providers":{"codex":{"enabled":"no"}}}']) {
     fs.writeFileSync(file, invalid)
@@ -236,5 +237,71 @@ test('loadConfig reports pending handback only when its key is missing and confi
   const warned = loadConfig(file)
   assert.equal(warned.error, null)
   assert.deepEqual(warned.warnings, [`${file}: unknown key typo`])
-  assert.deepEqual(warned.newSettings, ['handback', ...demos])
+  assert.deepEqual(warned.newSettings, ['handback', ...otherSettings])
+})
+
+test('Auto mode accepts partial settings, every method and every effort', () => {
+  for (const method of ['review', 'yolo', 'orchestrator']) {
+    assert.deepEqual(validateConfig({ autoMode: { method } }, KNOWN), { errors: [], warnings: [] })
+  }
+  for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) {
+    assert.deepEqual(validateConfig({ autoMode: { effort } }, KNOWN), { errors: [], warnings: [] })
+  }
+  for (const autoMode of [{}, { model: 'sonnet' }, { model: 'custom-model-id' }]) {
+    assert.deepEqual(validateConfig({ autoMode }, KNOWN), { errors: [], warnings: [] })
+  }
+})
+
+test('Auto mode rejects invalid settings', () => {
+  for (const autoMode of [null, [], true, 'review']) {
+    assert.deepEqual(validateConfig({ autoMode }, KNOWN), { errors: ['autoMode must be an object'], warnings: [] })
+  }
+  for (const method of ['auto', '', null, true]) {
+    assert.deepEqual(validateConfig({ autoMode: { method } }, KNOWN).errors, ['autoMode.method must be one of review, yolo, orchestrator'])
+  }
+  for (const model of [null, '', '  ', 42]) {
+    assert.deepEqual(validateConfig({ autoMode: { model } }, KNOWN).errors, ['autoMode.model must be a model name'])
+  }
+  for (const effort of ['auto', 1, false]) {
+    assert.deepEqual(validateConfig({ autoMode: { effort } }, KNOWN).errors, ['autoMode.effort must be one of low, medium, high, xhigh, max'])
+  }
+})
+
+test('Auto mode preserves null review effort and defaults absent effort to low', (t) => {
+  const file = path.join(tempDir(t), 'config.json')
+  const config = { autoMode: { effort: null } }
+  assert.deepEqual(validateConfig(config, KNOWN), { errors: [], warnings: [] })
+  fs.writeFileSync(file, JSON.stringify(config))
+  const loaded = loadConfig(file)
+  assert.equal(loaded.error, null)
+  assert.equal(loaded.autoMode.effort, null)
+  fs.writeFileSync(file, JSON.stringify({ autoMode: {} }))
+  assert.equal(loadConfig(file).autoMode.effort, 'low')
+})
+
+test('loadConfig resolves Auto mode defaults and custom settings', (t) => {
+  const file = path.join(tempDir(t), 'config.json')
+  assert.deepEqual(loadConfig(file).autoMode, autoModeDefaults)
+  const cases = [
+    [undefined, autoModeDefaults],
+    [{}, autoModeDefaults],
+    [{ method: 'orchestrator' }, { ...autoModeDefaults, method: 'orchestrator' }],
+    [{ model: 'haiku' }, { ...autoModeDefaults, model: 'claude-haiku-5-5' }],
+    [{ model: ' haiku ' }, { ...autoModeDefaults, model: 'claude-haiku-5-5' }],
+    [{ effort: 'high' }, { ...autoModeDefaults, effort: 'high' }],
+    [{ method: 'yolo', model: 'custom-model-id', effort: 'max' }, { method: 'yolo', model: 'custom-model-id', effort: 'max' }],
+  ]
+  for (const [autoMode, expected] of cases) {
+    fs.writeFileSync(file, JSON.stringify({ autoMode }))
+    const cfg = loadConfig(file)
+    assert.equal(cfg.error, null)
+    assert.deepEqual(cfg.autoMode, expected)
+    assert.equal(cfg.newSettings?.includes('auto-mode'), autoMode === undefined)
+  }
+  for (const invalid of ['{"autoMode":', '{"autoMode":{"method":"other"}}', '{"autoMode":{"method":"yolo"},"providers":[]}']) {
+    fs.writeFileSync(file, invalid)
+    const cfg = loadConfig(file)
+    assert.ok(cfg.error?.startsWith(`${file} is invalid`))
+    assert.deepEqual(cfg.autoMode, autoModeDefaults)
+  }
 })

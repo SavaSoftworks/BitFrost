@@ -211,10 +211,11 @@ for (const model of modelMap.get('gemini'))
 const sections = await settingsOf({
     allowedProfiles : [ '~/.claude', '~/.claude-work' ],
     handback : {enabled : true, model : 'sonnet', effort : 'low'},
+    autoMode : {method : 'review', model : 'sonnet', effort : 'low'},
     providers : {opencode : {enabled : true}},
 }, {codex : '/usr/local/bin/codex', zcode : '/opt/ZCode', opencode : null,
     omp : '/usr/local/bin/pi', gemini : '/usr/local/bin/gemini', crush : null, grok : null, agy : null},
-    newSettings ? '0.9.2' : '0.9.1');
+    '0.9.3');
 function totals(sessions, turns, tokens)
 {
     return {

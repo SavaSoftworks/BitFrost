@@ -11,7 +11,7 @@ import { execFile, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import type { ProviderEnv } from './provider.ts'
 import { PROVIDERS } from './providers/index.ts'
-import { FEATURES, EFFORTS, claudeModelId, pendingFeatures } from './features.ts'
+import { AUTO_MODE_DEFAULTS, AUTO_MODE_METHODS, FEATURES, EFFORTS, claudeModelId, pendingFeatures } from './features.ts'
 export { VERSION } from './version.ts'
 
 const HOME = os.homedir()
@@ -30,7 +30,9 @@ export function log(msg: string) {
   const line = `${new Date().toISOString()} ${msg}\n`
   if (process.stderr.isTTY) process.stderr.write(line)
   // A log that can't be written must never stop the helper, or its shutdown.
-  try { fs.appendFileSync(LOG, line) } catch {}
+  try {
+    fs.appendFileSync(LOG, line)
+  } catch {}
 }
 
 const expandHome = (p: string) => (p.startsWith('~') ? path.join(HOME, p.slice(1)) : p)
@@ -52,6 +54,7 @@ export type Config = {
   retention?: { eventsDays: number; messagesDays: number }
   // The Claude model that writes the handback step, or null when it's off.
   handback?: { model: string; effort: string | null } | null
+  autoMode: { method: (typeof AUTO_MODE_METHODS)[number]; model: string; effort: (typeof EFFORTS)[number] | null }
   // Features still to be asked about (bitfrost setup).
   newSettings?: string[]
   settingsUpToDate?: boolean
@@ -74,11 +77,17 @@ export function loadConfig(file = CONFIG): Config {
   if (cfg.codexBin) providers.codex = { bin: cfg.codexBin, ...providers.codex }
   if (cfg.zcodeDir) providers.zcode = { dir: cfg.zcodeDir, ...providers.zcode }
   const newSettings = problems.length ? [] : pendingFeatures(cfg).map((f) => f.id)
+  const reviewEffort = cfg.autoMode?.effort
   return {
     allowedProfiles: (cfg.allowedProfiles ?? ['~/.claude']).map(canonical),
     providers,
     retention: { eventsDays: cfg.retention?.eventsDays ?? 30, messagesDays: cfg.retention?.messagesDays ?? 180 },
     handback: cfg.handback?.enabled === true && cfg.handback.model ? { model: claudeModelId(cfg.handback.model), effort: cfg.handback.effort ?? null } : null,
+    autoMode: {
+      method: cfg.autoMode?.method ?? AUTO_MODE_DEFAULTS.method,
+      model: claudeModelId((cfg.autoMode?.model ?? AUTO_MODE_DEFAULTS.model).trim()),
+      effort: reviewEffort === undefined ? AUTO_MODE_DEFAULTS.effort : reviewEffort,
+    },
     // An invalid config is reported on its own, so it asks nothing.
     newSettings,
     settingsUpToDate: newSettings.length === 0,
@@ -114,6 +123,15 @@ export function validateConfig(cfg: unknown, known: string[] = PROVIDERS.map((p)
       if ('model' in h && (typeof h.model !== 'string' || !h.model)) errors.push('handback.model must be a model name')
       if (h.enabled === true && !h.model) errors.push('handback.model is needed when handback.enabled is true')
       if ('effort' in h && h.effort !== null && !EFFORTS.includes(h.effort)) errors.push(`handback.effort must be one of ${EFFORTS.join(', ')}`)
+    }
+  }
+  if ('autoMode' in c) {
+    const a = c.autoMode
+    if (!isObject(a)) errors.push('autoMode must be an object')
+    else {
+      if ('method' in a && !AUTO_MODE_METHODS.includes(a.method)) errors.push(`autoMode.method must be one of ${AUTO_MODE_METHODS.join(', ')}`)
+      if ('model' in a && (typeof a.model !== 'string' || !a.model.trim())) errors.push('autoMode.model must be a model name')
+      if ('effort' in a && a.effort !== null && !EFFORTS.includes(a.effort)) errors.push(`autoMode.effort must be one of ${EFFORTS.join(', ')}`)
     }
   }
   if ('providers' in c && !isObject(c.providers)) errors.push('providers must be an object')

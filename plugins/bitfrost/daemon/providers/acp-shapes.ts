@@ -6,7 +6,8 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
-import type { Decision, FileChange, Question } from '../events.ts'
+import type { Decision, EndReason, FileChange, Question } from '../events.ts'
+import type { Session } from '../session.ts'
 export { globMatch } from '../registry.ts'
 
 type Json = any
@@ -33,21 +34,19 @@ export const isSelect = (category: string) => (o: Json) => o?.category === categ
 
 // Compare real paths so a link inside the folder cannot point an edit outside it.
 // A missing path resolves through its parent; a dangling link resolves to nothing.
-function realPath(p: string): string | null {
-  try { return fs.realpathSync(p) } catch (e) {
+async function realPath(file: string): Promise<string | null> {
+  try { return await fs.promises.realpath(file) } catch (e) {
     if (!['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '')) return null
-    try { if (fs.lstatSync(p).isSymbolicLink()) return null } catch {}
-    const parent = path.dirname(p)
-    if (parent === p) return null
-    const real = realPath(parent)
-    return real ? path.join(real, path.basename(p)) : null
+    if ((await fs.promises.lstat(file).catch(() => null))?.isSymbolicLink()) return null
+    const parent = path.dirname(file)
+    if (parent === file) return null
+    const real = await realPath(parent)
+    return real ? path.join(real, path.basename(file)) : null
   }
 }
 
-// Whether file, relative to dir or absolute, is inside dir.
-export function inside(file: string, dir: string): boolean {
-  const f = realPath(path.resolve(dir, file))
-  const d = realPath(path.resolve(dir))
+export async function insideWorkspace(file: string, cwd: string): Promise<boolean> {
+  const [f, d] = await Promise.all([realPath(file), realPath(cwd)])
   if (!f || !d) return false
   const rel = path.relative(d, f)
   return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
@@ -190,12 +189,74 @@ export function permissionOutcome(options: Json[], decision: Decision): Json {
 }
 
 // Match task grants by exact command, file path or full input.
-export function grantKeyOf(t: ToolCall): string {
+export function grantKeyOf(t: ToolCall, cwd?: string): string {
   const raw = objectOf(t.rawInput)
   const file = str(t.content.find((c) => c?.type === 'diff')?.path) ?? str(raw.file_path) ?? str(raw.filePath) ?? str(raw.filepath) ?? str(raw.path)
   if (t.kind === 'execute') return `execute:${commandOf(t)}`
-  if (file && (FILE_KINDS.has(t.kind) || t.kind === 'read')) return `${t.kind}:${file}`
+  if (file && (FILE_KINDS.has(t.kind) || t.kind === 'read')) return `${t.kind}:${cwd === undefined ? file : path.resolve(cwd, file)}`
   return `${t.kind}:${t.name ?? t.title}:${JSON.stringify(raw)}`
+}
+
+class DeferredGrants extends Map<string, string> {
+  override set(id: string, key: string): this {
+    super.set(id, key)
+    const oldest = this.keys().next().value
+    if (this.size > 64 && oldest !== undefined) this.delete(oldest)
+    return this
+  }
+}
+
+export class ApprovalGrants {
+  readonly task = new Set<string>()
+  readonly deferred: Map<string, string> = new DeferredGrants()
+  private once = new Map<string, number>()
+  private nextTurn = new Map<string, number>()
+
+  turnStarted(): void {
+    this.once = this.nextTurn
+    this.nextTurn = new Map()
+  }
+
+  turnEnded(): void {
+    this.once.clear()
+  }
+
+  take(key: string): boolean {
+    if (this.task.has(key)) return true
+    let grants = this.once
+    let count = grants.get(key)
+    if (count === undefined) {
+      grants = this.nextTurn
+      count = grants.get(key)
+      if (count === undefined) return false
+    }
+    if (count === 1) grants.delete(key)
+    else grants.set(key, count - 1)
+    return true
+  }
+
+  settle(id: string, decision: Decision): boolean {
+    const key = this.deferred.get(id)
+    if (key === undefined) return false
+    this.deferred.delete(id)
+    if (decision === 'allow_session') this.task.add(key)
+    else if (decision === 'allow' && !this.task.has(key)) this.nextTurn.set(key, (this.nextTurn.get(key) ?? 0) + 1)
+    return true
+  }
+}
+
+export function classifyProviderError(error: string): EndReason {
+  if (/unauthori[sz]ed|\b401\b|\b403\b|api key|authenticat|forbidden|needs signing in|\binsufficient[\s_-]+(?:permissions?|scopes?)\b/i.test(error)) return 'auth'
+  if (/\binsufficient[\s_-]+(?:quota|credits?|balance|funds)\b|\bquota\b|\bquota_(?:exceeded|exhausted)\b|\bbilling\b|\bpayment required\b|\b402\b|\bcredit card declined\b/i.test(error)) return 'quota_exhausted'
+  if (/rate.?limit|\b429\b|too many requests/i.test(error)) return 'rate_limited'
+  if (/\bcrashed\b/i.test(error)) return 'crashed'
+  return 'error'
+}
+
+export function grantsFor(sessions: WeakMap<Session, ApprovalGrants>, session: Session): ApprovalGrants {
+  let grants = sessions.get(session)
+  if (!grants) sessions.set(session, (grants = new ApprovalGrants()))
+  return grants
 }
 
 const YES = /^(yes|y|true|approve|allow|accept|ok|confirm|proceed|continue)\b/i

@@ -15,9 +15,8 @@ export const TEST_SETTINGS: Feature[] = [
     default: setting.options[0], options: setting.options.map((value) => ({ value, label: value })) }],
 }))
 
-export function useTestSettings(t: TestContext, additional = TEST_SETTINGS) {
+export function useTestSettings(t: TestContext) {
   const original = [...FEATURES]
-  // Keep the real conditional handback questions alongside four controlled steps.
-  FEATURES.splice(0, FEATURES.length, ...original.filter((f) => f.id === 'handback'), ...additional)
+  FEATURES.push(...TEST_SETTINGS)
   t.after(() => FEATURES.splice(0, FEATURES.length, ...original))
 }

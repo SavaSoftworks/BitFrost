@@ -7,6 +7,7 @@
 #include "app.hpp"
 #include "metadata.hpp"
 #include "ui/list.hpp"
+#include "ui/slider.hpp"
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -82,6 +83,11 @@ namespace bf {
     }
 
     void App::update_setting_rows() {
+        bool slider_open = focus.back() == Focus::Slider;
+        bool setting_open = current == Page::Settings && (slider_open || focus.back() == Focus::Popup || editing());
+        Json open_key = setting_open ? item()["key"] : Json{};
+        Json item_type = setting_open ? item()["type"] : Json{};
+        int open_row = -1;
         setting_items.clear();
         std::vector<std::string> groups;
         for (auto &setting : section()["items"].array()) {
@@ -89,23 +95,46 @@ namespace bf {
             const auto &condition = setting["visibleWhen"];
             if (!condition.null()) {
                 visible = false;
-                for (auto &section_value : sections) {
-                    for (auto &other_setting : section_value["items"].array()) {
-                        if (other_setting["key"] == condition["key"]) {
-                            visible = other_setting["value"] == condition["equals"];
+                for (const auto &section_value : sections) {
+                    const auto &items = section_value["items"].array();
+                    auto match = std::find_if(items.begin(), items.end(), [&](const Json &other) {
+                        return other["key"] == condition["key"];
+                    });
+                    if (match != items.end()) {
+                        const auto &value = (*match)["value"];
+                        const auto &allowed = condition["in"];
+                        if (std::holds_alternative<Json::Array>(allowed.value)) {
+                            const auto &values = allowed.array();
+                            visible = std::find(values.begin(), values.end(), value) != values.end();
+                        } else {
+                            visible = value == condition["equals"];
                         }
+                        break;
                     }
                 }
             }
             if (visible) {
+                if (setting_open && !open_key.null() && setting["key"] == open_key &&
+                    (slider_open ? slider_options(setting) != nullptr : setting["type"] == item_type)) {
+                    open_row = int(setting_items.size());
+                }
                 setting_items.push_back(setting);
                 groups.push_back(setting["group"].str());
             }
         }
         setting_rows.reset(groups);
+        if (setting_open) {
+            if (open_row < 0) {
+                while (focus.back() == Focus::Slider || focus.back() == Focus::Popup || editing()) {
+                    back();
+                }
+            } else {
+                item_selection = open_row;
+            }
+        }
     }
 
-    Json App::item() const {
+    const Json &App::item() const {
         return at(visible_items(), item_selection);
     }
 
@@ -234,6 +263,10 @@ namespace bf {
             saving = false;
         }
         if (!reply["error"].null()) {
+            if (request_info.method == "settings.set" && slider_target) {
+                slider_target.reset();
+                last_click.reset();
+            }
             if (!request_info.quiet) {
                 message = reply["error"]["message"].str("BitFrost helper error");
             }
@@ -327,9 +360,18 @@ namespace bf {
         } else if (request_info.method == "settings.get") {
             revision = result["revision"].str();
             pending_settings = !result["settingsUpToDate"].boolean(!pending_settings);
+            Json previous_section = section()["id"];
             sections = result["sections"].array();
             loading_settings = false;
             move(section_selection, 0, sections.size());
+            if (!previous_section.null()) {
+                auto match = std::find_if(sections.begin(), sections.end(), [&](const Json &entry) {
+                    return entry["id"] == previous_section;
+                });
+                if (match != sections.end()) {
+                    section_selection = int(match - sections.begin());
+                }
+            }
             update_setting_rows();
             move(item_selection, 0, visible_items().size());
         } else if (write) {
@@ -339,6 +381,9 @@ namespace bf {
                 message += ": " + warning.str();
             }
             if (request_info.method == "settings.set") {
+                // Reads already in flight may contain values from before this write.
+                latest["settings.get:"] = 0;
+                loading_settings = false;
                 for (auto &section_value : sections) {
                     for (auto &setting : std::get<Json::Array>(section_value["items"].value)) {
                         if (setting["key"] == request_info.params["key"]) {
@@ -348,7 +393,10 @@ namespace bf {
                 }
                 update_setting_rows();
                 move(item_selection, 0, visible_items().size());
-                request("settings.get");
+                flush_slider_target();
+                if (!saving) {
+                    request("settings.get");
+                }
             } else {
                 if (request_info.method == "models.set") {
                     load_stats(true);
@@ -454,6 +502,56 @@ namespace bf {
         );
     }
 
+    void App::set_slider_option(int index) {
+        const Json &setting = item();
+        const auto *options = slider_options(setting);
+        if (options && index >= 0 && size_t(index) < options->size()) {
+            if (index != slider_selection(setting)) {
+                slider_target = SliderTarget{setting["key"], (*options)[size_t(index)]["value"], index};
+                flush_slider_target();
+            }
+        }
+    }
+
+    int App::slider_selection(const Json &setting) const {
+        if (slider_target && slider_target->key == setting["key"]) {
+            const auto &options = setting["options"].array();
+            int index = slider_target->index;
+            if (size_t(index) < options.size() && options[size_t(index)]["value"] == slider_target->value) {
+                return index;
+            }
+            for (size_t i = 0; i < options.size(); ++i) {
+                if (options[i]["value"] == slider_target->value) {
+                    return int(i);
+                }
+            }
+        }
+        return selected_option(setting);
+    }
+
+    void App::flush_slider_target() {
+        if (saving || !slider_target) {
+            return;
+        }
+        for (const auto &entry : sections) {
+            for (const auto &setting : entry["items"].array()) {
+                if (setting["key"] == slider_target->key) {
+                    const auto *options = slider_options(setting);
+                    if (options && slider_target->value != setting["value"] &&
+                        std::any_of(options->begin(), options->end(), [&](const Json &option) {
+                            return option["value"] == slider_target->value;
+                        })) {
+                        write_setting(setting, slider_target->value);
+                        return;
+                    }
+                    slider_target.reset();
+                    return;
+                }
+            }
+        }
+        slider_target.reset();
+    }
+
     void App::start_editor(const Json &setting, bool add) {
         adding_list = add;
         edit_key = setting["key"].str();
@@ -506,7 +604,7 @@ namespace bf {
         if (current != Page::Settings) {
             return;
         }
-        Json setting = item();
+        const Json &setting = item();
         int count = setting["type"].str() == "list" ? int(list_edit.array().size()) + 1
                                                     : int(setting["options"].array().size());
         popup_view.scroll(delta, count, popup_visible);
@@ -581,7 +679,7 @@ namespace bf {
                 int delta = event.key == Key::ScrollUp ? -1 : 1;
                 if (focus.back() == Focus::Popup || (editing() && adding_list)) {
                     scroll_popup(delta);
-                } else if (!editing()) {
+                } else if (!editing() && focus.back() != Focus::Slider) {
                     scroll_main(delta);
                 }
             }
@@ -599,7 +697,26 @@ namespace bf {
             back();
             return;
         }
-        if (transition == Transition::Exit || saving) {
+        if (transition == Transition::Exit) {
+            return;
+        }
+        if (focus.back() == Focus::Slider) {
+            if (event.key == Key::Enter) {
+                back();
+            } else {
+                int selected = slider_selection(item());
+                int last = int(item()["options"].array().size()) - 1;
+                if (event.key == Key::Home || event.key == Key::End) {
+                    set_slider_option(event.key == Key::Home ? 0 : last);
+                } else if (event.key == Key::Left || event.key == Key::Right) {
+                    bool right = event.key == Key::Right;
+                    set_slider_option(right ? selected + 1 : selected < 0 ? last : selected - 1);
+                }
+            }
+            return;
+        }
+        if (saving && !(event.key == Key::Enter && current == Page::Settings && focus.back() == Focus::List &&
+                        slider_target && slider_target->key == item()["key"] && slider_options(item()))) {
             return;
         }
         if (current == Page::Home) {
@@ -702,7 +819,7 @@ namespace bf {
             }
             load_stats();
         } else {
-            Json setting = item();
+            const Json &setting = item();
             auto type = setting["type"].str();
             if (focus.back() == Focus::Popup) {
                 if (type == "choice") {
@@ -728,18 +845,15 @@ namespace bf {
                 if (event.key == Key::Enter && !setting.null()) {
                     if (type == "bool") {
                         write_setting(setting, !setting["value"].boolean());
+                    } else if (slider_options(setting)) {
+                        focus.push_back(Focus::Slider);
                     } else if (type == "choice" || type == "list") {
                         popup_selection = 0;
                         popup_view.reset();
                         list_edit = setting["value"];
                         focus.push_back(Focus::Popup);
                         if (type == "choice") {
-                            for (size_t option_index = 0; option_index < setting["options"].array().size();
-                                 ++option_index) {
-                                if (setting["options"].array()[option_index]["value"] == setting["value"]) {
-                                    popup_selection = int(option_index);
-                                }
-                            }
+                            popup_selection = std::max(0, selected_option(setting));
                         }
                     } else {
                         start_editor(setting);

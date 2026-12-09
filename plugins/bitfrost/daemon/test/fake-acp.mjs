@@ -15,6 +15,7 @@ let nextId = 0 // opencode numbers its own requests from 0
 const waiting = new Map()
 const cancelled = new Set()
 const cancelWaiters = new Map()
+const modes = new Map()
 let options = structuredClone(scenario.newSession?.result?.configOptions ?? [])
 let turnIndex = 0
 let sessionIndex = 0
@@ -54,6 +55,10 @@ async function runTurn(id, sessionId) {
       if (step.update) send({ method: 'session/update', params: { sessionId, update: fill(step.update, sessionId) } })
       else if (step.delay) await new Promise((resolve) => setTimeout(resolve, step.delay))
       else if (step.ask) {
+        if (step.skipInYolo && modes.get(sessionId) === 'yolo') {
+          await play(step.then?.allow_once ?? [])
+          continue
+        }
         const answer = await ask(step.ask, fill(step.params, sessionId))
         const picked = answer.outcome?.optionId ? step.params.options.find((o) => o.optionId === answer.outcome.optionId)?.kind : (answer.outcome?.outcome ?? answer.action)
         await play(step.then?.[picked] ?? [])
@@ -106,6 +111,12 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     case 'session/set_model':
     case 'session/close':
     case 'session/delete':
+      return send({ id: msg.id, result: {} })
+    case 'session/set_mode':
+      if (!scenario.newSession?.result?.modes?.availableModes.some((mode) => mode.id === p.modeId)) {
+        return send({ id: msg.id, error: { code: -32602, message: 'unknown session mode' } })
+      }
+      modes.set(p.sessionId, p.modeId)
       return send({ id: msg.id, result: {} })
     case 'session/prompt':
       return void runTurn(msg.id, p.sessionId)

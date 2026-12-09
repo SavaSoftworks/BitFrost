@@ -12,10 +12,11 @@ import os from 'node:os'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
-import type { AgentEventBody, Decision, EndReason, Question } from '../events.ts'
+import type { AgentEventBody, ApprovalDecision, Decision, EndReason, Question } from '../events.ts'
 import type { HarnessModel, Provider, ProviderEnv, ProviderFactory, SpawnRequest } from '../provider.ts'
 import type { Session } from '../session.ts'
 import { processIdentity, killOwnedGroup, killOwnedGroups, type ProcessIdentity } from '../process.ts'
+import { ApprovalGrants, classifyProviderError, insideWorkspace } from './acp-shapes.ts'
 
 const CODING_PLAN = 'account:zai-individual-coding-plan'
 
@@ -39,10 +40,10 @@ const FILE_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'ApplyPatch', 'Noteboo
 // ZCode marks todo tools as having side effects, though they only update run bookkeeping.
 const HARMLESS_TOOLS = new Set(['TodoWrite', 'TodoRead'])
 // No nested subagents or runs scheduled outside BitFrost.
-const DISALLOWED_TOOLS = new Set(['Agent', 'CreateWorkflow', 'AmendWorkflow', 'CronCreate', 'OffPeakCreate'])
+const DISALLOWED_TOOLS = new Set(['Agent', 'CreateWorkflow', 'AmendWorkflow', 'SaveWorkflow', 'ResumeWorkflowRun', 'CronCreate', 'OffPeakCreate'])
 
 type Pending =
-  | { kind: 'approval'; session: Session; grantKey: string; resolve: (reply: Json) => void }
+  | { kind: 'approval'; session: Session; itemId: string | null; grantKey: string; resolve: (reply: Json) => void }
   | { kind: 'question'; session: Session; questions: Question[]; input: Json; resolve: (reply: Json) => void }
 
 type Turn = {
@@ -59,15 +60,16 @@ type Turn = {
   failed: boolean
   usageRequest?: string
   failure: { reason: EndReason; code?: string; error: string } | null
+  denied: { itemId: string | null; reason: string } | null
 }
 
-type State = { zcodeSessionId: string | null; cwd: string; mode: string; model: string; choiceFile: string; token: string; grants: Set<string>; turn: Turn | null; processes: ProcessIdentity[] }
+type State = { session: Session; zcodeSessionId: string | null; cwd: string; mode: string; canAsk: boolean; yolo: boolean; model: string; choiceFile: string; token: string; approvals: ApprovalGrants; turn: Turn | null; processes: ProcessIdentity[] }
 
 export class ZCodeAdapter implements Provider {
   readonly id = 'zcode'
   readonly displayName = 'ZCode'
   readonly vendor = 'Z.ai'
-  readonly capabilities = { steer: false, autoReview: false, questions: true, gates: 'all' as const }
+  readonly capabilities = { steer: false, autoReview: false, questions: true, yolo: true, gates: 'all' as const }
   readonly location: string
   readonly watch: string[]
   private states = new Map<string, State>()
@@ -140,14 +142,16 @@ export class ZCodeAdapter implements Provider {
     session.info.id = id
     const choiceFile = this.choiceFile(req.model, req.effort)
     // Edit mode permits local edits and routes other actions through the bridge hook.
-    const mode = req.canAskUser ? 'edit' : 'yolo'
+    const yolo = !!req.yolo
+    const canAsk = !!req.canAskUser
+    const mode = canAsk && !yolo ? 'edit' : 'yolo'
     if (req.canAskUser && !this.config.bridgeInstalled()) this.log('zcode: bridge hook not registered; GLM will be refused anything that needs asking (run: bitfrostd setup zcode)')
     const token = randomUUID()
-    this.states.set(id, { zcodeSessionId: null, cwd: req.cwd, mode, model: req.model, choiceFile, token, grants: new Set(), turn: null, processes: [] })
+    this.states.set(id, { session, zcodeSessionId: null, cwd: req.cwd, mode, canAsk, yolo, model: req.model, choiceFile, token, approvals: new ApprovalGrants(), turn: null, processes: [] })
     this.byToken.set(token, session)
     session.info.effort = req.effort ?? null
     session.info.plan = CODING_PLAN
-    session.setNativeRef({ zcodeSessionId: null, mode })
+    session.setNativeRef({ zcodeSessionId: null, mode, canAsk, yolo })
     session.acceptInput(req.prompt, 'started')
     this.runTurn(session, req.prompt)
     return id
@@ -170,7 +174,8 @@ export class ZCodeAdapter implements Provider {
   async attach(session: Session, ref: Json) {
     if (!ref?.zcodeSessionId) throw new Error("ZCode can't reopen this session: no native session id was saved")
     const token = randomUUID()
-    this.states.set(session.info.id, { zcodeSessionId: ref.zcodeSessionId, cwd: session.info.cwd, mode: ref.mode ?? 'edit', model: session.info.model, choiceFile: this.choiceFile(session.info.model, session.info.effort ?? undefined), token, grants: new Set(), turn: null, processes: [] })
+    const yolo = !!ref.yolo
+    this.states.set(session.info.id, { session, zcodeSessionId: ref.zcodeSessionId, cwd: session.info.cwd, mode: yolo ? 'yolo' : ref.mode ?? 'edit', canAsk: ref.canAsk ?? ref.mode !== 'yolo', yolo, model: session.info.model, choiceFile: this.choiceFile(session.info.model, session.info.effort ?? undefined), token, approvals: new ApprovalGrants(), turn: null, processes: [] })
     this.byToken.set(token, session)
   }
 
@@ -185,12 +190,24 @@ export class ZCodeAdapter implements Provider {
     const session = this.byToken.get(token)
     const st = session && this.states.get(session.info.id)
     if (!session || !st) return deny('Unknown bitfrost run.')
-    if (!st.turn || st.turn.interrupted) return deny('Stopped.')
+    const turn = st.turn
+    if (!turn || turn.interrupted || turn.wrongModel) return deny('Stopped.')
     const tool = String(input.tool_name ?? '')
     const args = input.tool_input ?? {}
-    if (DISALLOWED_TOOLS.has(tool)) return deny(`BitFrost subagents cannot use ${tool}: nested subagents, multi-agent workflows, and runs scheduled outside BitFrost are disabled.`)
+    const itemId = input.tool_use_id ?? null
+    turn.denied = null
+    if (DISALLOWED_TOOLS.has(tool)) {
+      const reason = `BitFrost subagents cannot use ${tool}: nested subagents, multi-agent workflows, and runs scheduled outside BitFrost are disabled.`
+      turn.denied = { itemId, reason }
+      return deny(reason)
+    }
 
     if (tool === 'AskUserQuestion') {
+      if (!st.canAsk) {
+        const reason = 'This BitFrost task cannot ask questions.'
+        turn.denied = { itemId, reason }
+        return deny(reason)
+      }
       const questions: Question[] = (args.questions ?? []).map((q: Json, i: number) => ({
         id: `q${i}`,
         header: q.header ?? '',
@@ -206,21 +223,31 @@ export class ZCodeAdapter implements Provider {
       })
     }
 
+    if (st.yolo) return null
     const scope = input.sideEffectScope
     const file = args.file_path ?? args.path ?? args.notebook_path
     if (scope === 'none' || HARMLESS_TOOLS.has(tool)) return null
-    if (FILE_TOOLS.has(tool) && typeof file === 'string' && inside(path.resolve(st.cwd, file), st.cwd)) return null
+    if (FILE_TOOLS.has(tool) && typeof file === 'string') {
+      const local = await insideWorkspace(path.resolve(st.cwd, file), st.cwd)
+      if (st.turn !== turn || turn.interrupted || turn.wrongModel) return deny('Stopped.')
+      if (local) return null
+    }
 
     const grantKey = `${tool}:${tool === 'Bash' ? args.command : (file ?? JSON.stringify(args))}`
-    if (st.grants.has(grantKey)) return allow()
+    if (st.approvals.take(grantKey)) return allow()
+    if (!st.canAsk) {
+      const reason = 'This BitFrost task runs without asking, so actions that need approval are refused.'
+      turn.denied = { itemId, reason }
+      return deny(reason)
+    }
     const approvalId = randomUUID()
     const title = tool === 'Bash' ? `run \`${args.command}\`` : file ? `${tool === 'Read' ? 'read' : 'change'} ${file}` : `use ${tool}`
     const detail = [args.description ? `It says: ${args.description}` : null, input.riskLevel ? `ZCode rates this ${input.riskLevel} risk.` : null, `In ${st.cwd}`]
       .filter(Boolean)
       .join('\n')
     return new Promise((resolve) => {
-      this.pending.set(approvalId, { kind: 'approval', session, grantKey, resolve })
-      session.push({ type: 'approval_requested', approvalId, itemId: input.tool_use_id ?? null, kind: tool === 'Bash' ? 'command' : 'file_change', title, detail, tool, input: args })
+      this.pending.set(approvalId, { kind: 'approval', session, itemId, grantKey, resolve })
+      session.push({ type: 'approval_requested', approvalId, itemId, kind: tool === 'Bash' ? 'command' : 'file_change', title, detail, tool, input: args })
     })
   }
 
@@ -228,14 +255,24 @@ export class ZCodeAdapter implements Provider {
     return [...this.pending].filter(([, p]) => p.kind === 'approval' && p.session === session).map(([id]) => id)
   }
 
-  resolveApproval(session: Session, approvalId: string, decision: Decision, reason?: string): boolean {
+  resolveApproval(session: Session, approvalId: string, decision: ApprovalDecision, reason?: string): boolean {
     const p = this.pending.get(approvalId)
-    if (!p || p.kind !== 'approval' || p.session !== session) return false
+    const st = this.states.get(session.info.id)
+    if (!st || !p || p.kind !== 'approval' || p.session !== session) return false
     this.pending.delete(approvalId)
-    if (decision === 'allow_session') this.states.get(session.info.id)?.grants.add(p.grantKey)
-    p.resolve(decision === 'deny' ? deny(reason || 'The user denied this.') : allow())
-    session.push({ type: 'approval_resolved', approvalId, decision })
+    if (decision === 'allow_session') st.approvals.task.add(p.grantKey)
+    if (decision === 'defer') st.approvals.deferred.set(approvalId, p.grantKey)
+    const refusal = reason || 'The user denied permission.'
+    if (decision === 'deny' && st.turn) st.turn.denied = { itemId: p.itemId, reason: refusal }
+    const resolved = decision === 'defer' ? 'deny' : decision
+    p.resolve(resolved === 'deny' ? deny(refusal) : allow())
+    session.push({ type: 'approval_resolved', approvalId, decision: resolved })
     return true
+  }
+
+  settleDeferred(session: Session, approvalId: string, decision: Decision): boolean {
+    const st = this.states.get(session.info.id)
+    return st?.session === session && st.approvals.settle(approvalId, decision)
   }
 
   pendingQuestions(session: Session): string[] {
@@ -260,31 +297,36 @@ export class ZCodeAdapter implements Provider {
   }
 
   async interrupt(session: Session): Promise<void> {
-    for (const [id, p] of this.pending) if (p.session === session) {
-      this.pending.delete(id)
-      p.resolve(deny('Stopped.'))
-    }
+    this.dropPending(session)
     const st = this.states.get(session.info.id)
     if (!st?.turn) return
     st.turn.interrupted = true
     killGroup(st.turn.proc, 'SIGTERM')
   }
 
+  private dropPending(session: Session) {
+    for (const [id, p] of this.pending) if (p.session === session) {
+      this.pending.delete(id)
+      p.resolve(deny('Stopped.'))
+      if (p.kind === 'approval') session.push({ type: 'approval_resolved', approvalId: id, decision: 'deny' })
+    }
+  }
+
   dispose() {
     for (const session of this.byToken.values()) {
       session.dropInputs()
+      this.dropPending(session)
       if (!this.states.get(session.info.id)?.turn) killOwnedGroup(session.nativeRef?.process, this.log)
     }
     for (const st of this.states.values()) if (st.turn) { st.turn.interrupted = true; killGroup(st.turn.proc, 'SIGKILL') }
     killOwnedGroups([...this.states.values()].flatMap((st) => st.processes), this.log)
+    this.states.clear()
+    this.byToken.clear()
   }
 
   disposeSession(session: Session) {
     session.dropInputs()
-    for (const [id, p] of this.pending) if (p.session === session) {
-      this.pending.delete(id)
-      p.resolve(deny('Stopped.'))
-    }
+    this.dropPending(session)
     const st = this.states.get(session.info.id)
     if (!st) return
     if (st.turn) {
@@ -321,8 +363,9 @@ export class ZCodeAdapter implements Provider {
         BITFROST_NODE: process.execPath,
       },
     })
-    const turn: Turn = { proc, turnId, interrupted: false, wrongModel: null, finalText: '', text: new Map(), reasoning: new Map(), builtInMessages: new Set(), tools: new Map(), stderr: '', failed: false, failure: null }
+    const turn: Turn = { proc, turnId, interrupted: false, wrongModel: null, finalText: '', text: new Map(), reasoning: new Map(), builtInMessages: new Set(), tools: new Map(), stderr: '', failed: false, failure: null, denied: null }
     st.turn = turn
+    st.approvals.turnStarted()
     if (proc.pid) {
       const identity = processIdentity(proc.pid, turnId)
       st.processes.push(identity)
@@ -359,6 +402,8 @@ export class ZCodeAdapter implements Provider {
     proc.on('error', (e) => {
       if (st.turn !== turn) return
       st.turn = null
+      st.approvals.turnEnded()
+      this.dropPending(session)
       this.log(`zcode could not run: ${e.message}`)
       session.push({ type: 'turn_completed', turnId: turn.turnId, status: 'failed', reason: 'crashed', plan: CODING_PLAN, finalText: '', error: `ZCode could not run: ${e.message}` })
     })
@@ -383,20 +428,29 @@ export class ZCodeAdapter implements Provider {
       // Only groups with a process left are worth sweeping later.
       st.processes = st.processes.filter((p) => { try { process.kill(-p.pgid, 0); return true } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM' } })
       st.turn = null
-      const status = turn.wrongModel ? 'failed' : turn.interrupted ? 'interrupted' : turn.failure || code !== 0 ? 'failed' : 'completed'
+      st.approvals.turnEnded()
+      this.dropPending(session)
+      const exitError = turn.stderr.trim().split('\n').slice(-3).join(' ') || `exit ${code ?? signal}`
+      if (!turn.interrupted && code !== 0 && !turn.failure) {
+        const reason = classifyProviderError(exitError)
+        turn.failure = { reason: reason === 'error' ? 'crashed' : reason, error: exitError }
+      }
+      const specific = turn.failure && !['error', 'permission_denied'].includes(turn.failure.reason)
+      const failure: Turn['failure'] = !specific && turn.denied ? { reason: 'permission_denied', error: turn.denied.reason } : turn.failure
+      const status = turn.wrongModel || specific || turn.denied ? 'failed' : turn.interrupted ? 'interrupted' : failure ? 'failed' : 'completed'
       if (status === 'failed') this.log(`zcode turn failed code=${code} signal=${signal}: ${turn.stderr.trim().slice(-500)}`)
       session.push({
         type: 'turn_completed',
         turnId: turn.turnId,
         status,
-        reason: turn.wrongModel ? 'wrong_model' : turn.interrupted ? 'interrupted' : turn.failure?.reason ?? (status === 'completed' ? 'end_turn' : 'crashed'),
-        providerErrorCode: turn.failure?.code,
+        reason: turn.wrongModel ? 'wrong_model' : status === 'interrupted' ? 'interrupted' : failure?.reason ?? 'end_turn',
+        providerErrorCode: failure?.code,
         plan: CODING_PLAN,
         finalText: turn.finalText || [...turn.text.values()].join(''),
         error: turn.wrongModel
-          ? `ZCode started ${turn.wrongModel} instead of ${st.model}; stopped it`
+          ? [`ZCode started ${turn.wrongModel} instead of ${st.model}; stopped it`, turn.denied?.reason].filter(Boolean).join('\n')
           : status === 'failed'
-            ? turn.failure?.error || turn.stderr.trim().split('\n').slice(-3).join(' ') || `exit ${code}`
+            ? [failure?.error || exitError, specific ? turn.denied?.reason : null].filter(Boolean).join('\n')
             : undefined,
       })
     }
@@ -407,7 +461,10 @@ export class ZCodeAdapter implements Provider {
     switch (ev.type) {
       case 'model.streaming': {
         const id = p.assistantMessageId
-        if (p.kind === 'text_delta') turn.text.set(id, (turn.text.get(id) ?? '') + (p.delta ?? ''))
+        if (p.kind === 'text_delta') {
+          if (turn.denied && p.delta?.trim()) turn.denied = null
+          turn.text.set(id, (turn.text.get(id) ?? '') + (p.delta ?? ''))
+        }
         else if (p.kind === 'reasoning_delta') turn.reasoning.set(id, (turn.reasoning.get(id) ?? '') + (p.delta ?? ''))
         else if (p.kind === 'text_end' || p.kind === 'finish') {
           const text = (turn.text.get(id) ?? '').trim()
@@ -425,9 +482,13 @@ export class ZCodeAdapter implements Provider {
       }
       case 'tool.updated': {
         if (p.source === 'subagent') return
-        if (p.kind === 'scheduled') turn.tools.set(p.toolCallId, { name: p.toolName ?? 'tool', input: p.input })
+        if ((p.kind === 'scheduled' || p.kind === 'started') && turn.denied?.itemId != null && p.toolCallId !== turn.denied.itemId && !turn.tools.has(p.toolCallId)) turn.denied = null
+        if (p.kind === 'scheduled') {
+          turn.tools.set(p.toolCallId, { name: p.toolName ?? 'tool', input: p.input })
+        }
         else if (p.kind === 'started') {
           const t = turn.tools.get(p.toolCallId) ?? { name: p.toolName ?? 'tool', input: {} }
+          turn.tools.set(p.toolCallId, t)
           emit({ type: 'tool_started', itemId: p.toolCallId, name: t.name, input: t.input })
         } else if (p.kind === 'result' || p.kind === 'error') {
           const t = turn.tools.get(p.toolCallId) ?? { name: p.toolName ?? 'tool', input: {} }
@@ -459,9 +520,11 @@ export class ZCodeAdapter implements Provider {
         return
       case 'turn.completed':
         if (!turn.failed) turn.failure = null
+        if (turn.denied && p.response?.trim() && p.response.trim() !== turn.finalText) turn.denied = null
         if (p.response != null && !this.emitBuiltInText(turn, p.response, `${turn.turnId}:completed`, emit, true)) turn.finalText = p.response
         return
       case 'result':
+        if (turn.denied && ev.response?.trim() && ev.response.trim() !== turn.finalText) turn.denied = null
         if (ev.response != null && !this.emitBuiltInText(turn, ev.response, `${turn.turnId}:result`, emit, true)) turn.finalText = ev.response
         return
     }
@@ -532,7 +595,9 @@ export function classifyZCodeError(code: string | undefined): EndReason {
 function zcodeFailure(error: Json): Turn['failure'] {
   const business = /^\d+$/.test(String(error.code)) || classifyZCodeError(error.code) !== 'error' ? error.code : null
   const code = error.attribution?.providerErrorCode ?? error.providerErrorCode ?? error.providerCode ?? error.businessCode ?? business ?? error.statusCode ?? error.code
-  return { reason: classifyZCodeError(code == null ? undefined : String(code)), code: code == null ? undefined : String(code), error: String(error.message ?? error.reason ?? 'ZCode model request failed') }
+  const reason = classifyZCodeError(code == null ? undefined : String(code))
+  const message = String(error.message ?? error.reason ?? 'ZCode model request failed')
+  return { reason: reason === 'error' ? classifyProviderError(message) : reason, code: code == null ? undefined : String(code), error: message }
 }
 
 function findModelId(value: Json, depth = 0): string | null {
@@ -551,9 +616,6 @@ const allow = (updatedInput?: Json) => ({
 const deny = (reason: string) => ({
   hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason },
 })
-const inside = (file: string, dir: string) => file === dir || file.startsWith(dir.endsWith('/') ? dir : `${dir}/`)
-
-
 const HOME = os.homedir()
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 // Copy the bridge to a fixed path so ZCode's config survives plugin updates.

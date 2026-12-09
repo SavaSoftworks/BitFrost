@@ -917,17 +917,42 @@ def run(binary, broker, measure=False, snapshots=None, no_anim=False):
             key(b"\x1b[5~")
             assert screen.selected(left=28) == first_option, "Choice picker Page Up failed"
             key(b"s\r", 0.2)
+            # Handback Effort is a slider. Check its popup and its saved inline row.
+            assert "Effort: ●─○─○─○─○ low" in screen.text(), "Effort row did not render its initial stop"
             key(b"s\r")
-            key(b"w\r", 0.2)
+            wait_for(lambda: "A/D, Left/Right" in screen.text(), "Effort slider popup did not open")
+            key(b"\x1b[C", 0.2)
+            wait_for(lambda: "○─●─○─○─○ medium" in screen.text() and "Saved" in screen.text(),
+                     "Effort slider did not save the next stop")
+            key(b"\r")
+            assert "Effort: ○─●─○─○─○ medium" in screen.selected(left=27), (
+                "Right did not move the Effort row to medium"
+            )
             key(b"q")
-            key(b"s\r")
+
+            def select_settings_section(title):
+                key(b"\x1b[H")
+                for _ in range(screen.height):
+                    if title in screen.selected(right=25):
+                        key(b"\r")
+                        return
+                    key(b"s")
+                raise AssertionError(f"Could not select the {title} settings section")
+
+            select_settings_section("History")
+            key(b"\x1b[H")
+            wait_for(lambda: "Raw events:" in screen.selected(left=27), "Raw events row was not selected")
             key(b"\r")
             key(b"\x1b[H\x1b[3~\x1b[3~45\r", 0.2)
+            wait_for(lambda: "Raw events: 45 days" in screen.selected(left=27), "Raw events edit did not save")
             key(b"q")
-            key(b"s\r")
-            key(b"s\r")
+            select_settings_section("Harnesses")
+            key(b"\x1b[Hs")
+            wait_for(lambda: "Location:" in screen.selected(left=27), "Harness Location row was not selected")
+            key(b"\r")
             key(b"/opt/wasdeq\r", 0.2)
-            assert "/opt/wasdeq (set by you)" in screen.text(), "Explicit harness location did not say set by you"
+            wait_for(lambda: "/opt/wasdeq (set by you)" in screen.text(),
+                     "Explicit harness location did not say set by you")
             requests = [json.loads(line) for line in log.read_text().splitlines()]
             writes = [r for r in requests if r["method"] == "settings.set"]
             assert any(
@@ -936,7 +961,9 @@ def run(binary, broker, measure=False, snapshots=None, no_anim=False):
             assert any(r["params"]["key"] == "handback.model" for r in writes), "Model picker failed"
             assert any(r["params"]["value"] == "/opt/wasdeq" for r in writes), "Text editor failed"
             assert any(r["params"]["value"] == 45 for r in writes), "Number editor failed"
-            assert any(r["params"]["key"] == "handback.effort" for r in writes), "Choice picker failed"
+            assert any(
+                r["params"]["key"] == "handback.effort" and r["params"]["value"] == "medium" for r in writes
+            ), "Effort slider did not write medium"
             assert any(r["method"] == "models.set" for r in requests), "Model toggle failed"
             assert all(r["params"].get("model") for r in requests if r["method"] == "models.stats"), (
                 "Stats request omitted the highlighted model"

@@ -1,6 +1,6 @@
 {
   "name": "bitfrost",
-  "version": "0.9.3",
+  "version": "1.0.0",
   "description": "Use Codex, ZCode, ACP apps (opencode, Oh My Pi, Gemini CLI), Crush, Grok Build and Antigravity as Claude Code subagents",
   "author": {
     "name": "Nick Germaine"

@@ -23,6 +23,7 @@ namespace bf {
 
     std::vector<std::pair<std::string, std::string>> App::control_mappings() const {
         std::vector<std::pair<std::string, std::string>> rows;
+        bool slider = focus.back() == Focus::Slider;
         auto add = [&](std::string action, std::string keyboard, std::string_view pad = {}) {
             if (controller && !pad.empty()) {
                 keyboard += " • ";
@@ -30,17 +31,24 @@ namespace bf {
             }
             rows.emplace_back(std::move(action), std::move(keyboard));
         };
-        add(configuration.open ? "Choose answer" : "Navigation",
-            editing()            ? "Left/Right"
+        add(configuration.open ? "Choose answer"
+            : slider           ? "Adjust slider"
+                               : "Navigation",
+            slider               ? "A/D, Left/Right"
+            : editing()          ? "Left/Right"
             : configuration.open ? "W/S, Up/Down"
                                  : "WASD, Arrows",
             "D-pad/L-Stick");
         if (configuration.open) {
             add("Previous / Next step", "A/D, Left/Right", "D-pad/L-Stick");
         }
-        add("Confirm/Select", editing() ? "Enter" : "Enter/E", controller ? controller->confirm() : "");
+        add(slider ? "Close slider" : "Confirm/Select",
+            editing() ? "Enter" : "Enter/E",
+            controller ? controller->confirm() : "");
         add("Back/Cancel", editing() ? "Esc" : "Esc/Q", controller ? controller->cancel() : "");
-        if (editing()) {
+        if (slider) {
+            add("First / Last stop", "Home/End");
+        } else if (editing()) {
             add("Start / End of text", "Home/End");
             add("Delete character", "Backspace / Delete");
             add("Enter text", "Keyboard");
@@ -58,8 +66,12 @@ namespace bf {
             }
         }
         if (mouse_enabled) {
-            add(editing() ? "Place cursor" : "Select / Activate item",
-                editing() ? "Click field" : "Click / Double-click");
+            add(editing() ? "Place cursor"
+                : slider  ? "Select slider stop"
+                          : "Select / Activate item",
+                editing() ? "Click field"
+                : slider  ? "Click stop"
+                          : "Click / Double-click");
             add("Dismiss popup", "Click outside");
         }
         add("Quit", "Ctrl+C");

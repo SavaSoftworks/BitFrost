@@ -30,12 +30,13 @@ export const OPENCODE: AcpAgentSpec = {
   // OPENCODE_PERMISSION overrides config; the content form covers older versions.
   env: {
     OPENCODE_PERMISSION: JSON.stringify(OPENCODE_PERMISSION),
-    OPENCODE_CONFIG_CONTENT: JSON.stringify({ permission: OPENCODE_PERMISSION }),
+    OPENCODE_CONFIG_CONTENT: JSON.stringify({ permission: OPENCODE_PERMISSION, experimental: { continue_loop_on_deny: true } }),
   },
   loginCommand: 'opencode auth login',
   optIn: true,
   gates: 'all',
-  note: "Serves many companies' models, named provider/model. Denying a request ends opencode's turn. An agent's own `permission` block in the user's opencode config still applies on top.",
+  yolo: 'gate',
+  note: "Serves many companies' models, named provider/model. Recent OpenCode versions continue after a denial. Agent permissions in the user's config still apply.",
 }
 
 export const OMP: AcpAgentSpec = {
@@ -62,6 +63,7 @@ export const OMP: AcpAgentSpec = {
   optIn: true,
   // Report only commands, deletes and moves until broader form approvals are seen live.
   gates: 'destructive',
+  yolo: 'gate',
   note: "Serves many companies' models, named provider/model. Starts with thinking off unless an effort is chosen. A command may be asked about twice: once as a permission request, once as a yes/no form.",
 }
 
@@ -75,6 +77,7 @@ export const GEMINI: AcpAgentSpec = {
   loginCommand: 'gemini',
   optIn: true,
   gates: 'all',
+  yolo: 'mode',
   note: 'Lists its models the older way (no thought levels) and takes session/set_model.',
 }
 

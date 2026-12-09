@@ -13,9 +13,10 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { AcpProvider, type AcpAgentSpec, type AcpOptions } from '../providers/acp.ts'
-import { claudeTool, unifiedDiff, vendorOf } from '../providers/acp-shapes.ts'
-import { geminiProvider, ompProvider, opencodeProvider } from '../providers/acp-agents.ts'
+import { ApprovalGrants, classifyProviderError, claudeTool, unifiedDiff, vendorOf } from '../providers/acp-shapes.ts'
+import { GEMINI, OMP, OPENCODE, geminiProvider, ompProvider, opencodeProvider } from '../providers/acp-agents.ts'
 import { Session } from '../session.ts'
+import { agentText, confirm, permission, question } from './fixtures/acp/approvals.ts'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const FAKE = path.join(HERE, 'fake-acp.mjs')
@@ -48,9 +49,9 @@ function newSession(cwd: string, model: string): Session {
   return new Session({ id: '', harness: 'fake', agent: 'test', model, cwd, state: 'running' })
 }
 
-async function spawn(run: Run, model: string, effort?: string): Promise<Session> {
+async function spawn(run: Run, model: string, effort?: string, yolo?: boolean): Promise<Session> {
   const session = newSession(run.dir, model)
-  await run.provider.spawnSession(session, { model, effort, cwd: run.dir, prompt: 'List the files.', developerInstructions: INSTRUCTIONS, canAskUser: true })
+  await run.provider.spawnSession(session, { model, effort, cwd: run.dir, prompt: 'List the files.', developerInstructions: INSTRUCTIONS, canAskUser: true, yolo })
   return session
 }
 
@@ -76,7 +77,7 @@ test('the handshake offers only form questions and never signs in', async () => 
     assert.strictEqual(prompt.sessionId, 'ses_1')
     assert.deepStrictEqual(prompt.prompt, [{ type: 'text', text: INSTRUCTIONS }, { type: 'text', text: 'List the files.' }])
     assert.match(session.info.id, /^fake_/)
-    assert.deepStrictEqual(run.provider.capabilities, { steer: false, autoReview: false, questions: true, gates: 'all' })
+    assert.deepStrictEqual(run.provider.capabilities, { steer: false, autoReview: false, questions: true, gates: 'all', yolo: false })
   } finally {
     run.stop()
   }
@@ -304,7 +305,7 @@ test('allow for this task is kept by bitfrost for the exact action; the app only
   }
 })
 
-test('a real opencode run: the reject answer, the command it was about, and the context size', async () => {
+test('a real OpenCode denial reports a failed turn with the reason', async () => {
   const run = fake('opencode-reject.json', { loginCommand: 'opencode auth login' })
   try {
     const session = await spawn(run, 'opencode-go/deepseek-v4-flash', 'low')
@@ -312,7 +313,7 @@ test('a real opencode run: the reject answer, the command it was about, and the 
     await until('the permission request', () => !!find(session, 'approval_requested'))
     const asked = find(session, 'approval_requested')
     assert.deepStrictEqual([asked.title, asked.tool, asked.input], ['run `ls -a`', 'Bash', { command: 'ls -a' }])
-    run.provider.resolveApproval(session, asked.approvalId, 'deny')
+    run.provider.resolveApproval(session, asked.approvalId, 'deny', 'Auto mode blocked this: use a narrower command.')
     await done(session)
     assert.deepStrictEqual(types(session), ['turn_started', 'command_started', 'approval_requested', 'approval_resolved', 'command_completed', 'usage', 'usage', 'turn_completed'])
     assert.deepStrictEqual(run.sent().find((m) => m.result?.outcome).result, { outcome: { outcome: 'selected', optionId: 'reject' } })
@@ -321,7 +322,8 @@ test('a real opencode run: the reject answer, the command it was about, and the 
     assert.strictEqual(find(session, 'command_completed').status, 'failed')
     const usage = session.events.filter((e) => e.type === 'usage') as any[]
     assert.deepStrictEqual(usage.map((e) => [e.inputTokens, e.outputTokens]), [[10388, 0], [10388, 46]])
-    assert.strictEqual(find(session, 'turn_completed').status, 'completed')
+    const end = find(session, 'turn_completed')
+    assert.deepStrictEqual([end.status, end.reason, end.error], ['failed', 'permission_denied', 'Auto mode blocked this: use a narrower command.'])
   } finally {
     run.stop()
   }
@@ -470,7 +472,7 @@ test('the agent table: overlays, env and vendors', () => {
   assert.deepStrictEqual(launch(opencode).args, ['acp'])
   const permission = JSON.parse(launch(opencode).env.OPENCODE_PERMISSION)
   assert.deepStrictEqual([permission.bash, permission.edit, permission.webfetch, permission.task], ['ask', 'ask', 'ask', 'deny'])
-  assert.deepStrictEqual(JSON.parse(launch(opencode).env.OPENCODE_CONFIG_CONTENT), { permission })
+  assert.deepStrictEqual(JSON.parse(launch(opencode).env.OPENCODE_CONFIG_CONTENT), { permission, experimental: { continue_loop_on_deny: true } })
   assert.strictEqual(opencode.vendor, undefined)
 
   const omp = ompProvider.create(env('/opt/omp')) as AcpProvider
@@ -486,6 +488,19 @@ test('the agent table: overlays, env and vendors', () => {
   assert.strictEqual(gemini.vendor, 'Google')
   assert.ok([opencodeProvider, ompProvider, geminiProvider].every((f) => f.optIn))
 })
+
+for (const [message, reason] of [
+  ['insufficient permissions', 'auth'],
+  ['insufficient scope', 'auth'],
+  ['insufficient scope to access billing', 'auth'],
+  ['Insufficient credits', 'quota_exhausted'],
+  ['credit card declined', 'quota_exhausted'],
+  ['Could not open /tmp/credit/report.json', 'error'],
+] as const) {
+  test(`classifyProviderError reports ${reason} for "${message}"`, () => {
+    assert.equal(classifyProviderError(message), reason)
+  })
+}
 
 test('unifiedDiff', () => {
   assert.strictEqual(unifiedDiff('a\nb\nc\n', 'a\nb\nc\n'), '')
@@ -518,18 +533,6 @@ test('claudeTool maps the apps\' spellings to Claude Code tools', () => {
 })
 
 
-test('a denial followed by end_turn keeps the successful end reason', async () => {
-  const run = fake('opencode-reject.json')
-  try {
-    const s = await spawn(run,'opencode-go/deepseek-v4-flash')
-    await until('approval',() => !!find(s,'approval_requested'))
-    run.provider.resolveApproval(s,find(s,'approval_requested').approvalId,'deny','Do not run that command.')
-    await done(s)
-    assert.equal(find(s,'turn_completed').reason,'end_turn')
-    assert.equal(find(s,'turn_completed').error,undefined)
-  } finally { run.stop() }
-})
-
 function scenarioFile(t: any, changes: any) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(),'bitfrost-acp-phase1-'))
   const scenario = JSON.parse(fs.readFileSync(path.join(HERE,'fixtures','acp','gemini-models.json'),'utf8'))
@@ -538,6 +541,240 @@ function scenarioFile(t: any, changes: any) {
   fs.writeFileSync(file,JSON.stringify(scenario))
   t.after(() => fs.rmSync(dir,{ recursive:true,force:true }))
   return file
+}
+
+const approvalAnswers = (run: Run) => run.sent().flatMap((m) => {
+  const value = m.result?.outcome?.optionId ?? m.result?.content?.allow
+  return value === undefined ? [] : [value]
+})
+
+test('an unused settled allow expires after the next ACP turn', async (t) => {
+  const run = fake(scenarioFile(t, { turns: [[permission('initial')], [], [permission('later')]] }))
+  try {
+    const session = await spawn(run, 'auto-gemini-3')
+    await until('initial approval', () => run.provider.pendingApprovals(session).length === 1)
+    const [id] = run.provider.pendingApprovals(session)
+    assert.ok(run.provider.resolveApproval(session, id, 'defer'))
+    assert.ok(run.provider.settleDeferred(session, id, 'allow'))
+    await done(session)
+    await run.provider.sendInput(session, 'Take another route.')
+    await done(session, 2)
+    await run.provider.sendInput(session, 'Try the original command.')
+    await until('new approval', () => run.provider.pendingApprovals(session).length === 1)
+    assert.ok(run.provider.resolveApproval(session, run.provider.pendingApprovals(session)[0], 'deny'))
+    await done(session, 3)
+    assert.deepEqual(approvalAnswers(run), ['no', 'no'])
+  } finally { run.stop() }
+})
+
+test('ApprovalGrants keeps the 64 most recent deferred requests', () => {
+  const grants = new ApprovalGrants()
+  for (let i = 0; i < 66; i++) grants.deferred.set(String(i), `command:${i}`)
+  assert.equal(grants.deferred.size, 64)
+  assert.equal(grants.settle('0', 'allow'), false)
+  assert.equal(grants.settle('1', 'allow'), false)
+  assert.equal(grants.settle('2', 'allow'), true)
+  assert.equal(grants.settle('65', 'allow'), true)
+  grants.turnStarted()
+  assert.equal(grants.take('command:2'), true)
+  assert.equal(grants.take('command:2'), false)
+  grants.turnEnded()
+  grants.turnStarted()
+  assert.equal(grants.take('command:65'), false)
+})
+
+test('ApprovalGrants consumes a settled allow once during a running turn', () => {
+  const grants = new ApprovalGrants()
+  const key = 'command:build'
+  grants.turnStarted()
+  grants.deferred.set('live', key)
+  assert.equal(grants.settle('live', 'allow'), true)
+  assert.equal(grants.take(key), true)
+  assert.equal(grants.take(key), false)
+
+  grants.turnEnded()
+  grants.deferred.set('next', key)
+  assert.equal(grants.settle('next', 'allow'), true)
+  grants.turnStarted()
+  assert.equal(grants.take(key), true)
+  assert.equal(grants.take(key), false)
+
+  grants.deferred.set('session', key)
+  assert.equal(grants.settle('session', 'allow_session'), true)
+  assert.equal(grants.take(key), true)
+  grants.turnEnded()
+  grants.turnStarted()
+  assert.equal(grants.take(key), true)
+  assert.equal(grants.take(key), true)
+})
+
+for (const outstanding of [false, true]) {
+  test(outstanding ? 'a rejected ACP prompt withdraws the outstanding approval' : 'an ACP quota error wins over the denial', async (t) => {
+    const run = fake(scenarioFile(t, { turns: [[permission('first'), { waitCancel: true }], [permission('second')]] }))
+    try {
+      const session = await spawn(run, 'auto-gemini-3')
+      await until('first approval', () => run.provider.pendingApprovals(session).length === 1)
+      const [first] = run.provider.pendingApprovals(session)
+      if (!outstanding) assert.ok(run.provider.resolveApproval(session, first, 'deny', 'Review blocked the command.'))
+      const { id } = run.sent().find((m) => m.method === 'session/prompt')
+      ;(run.provider as any).onLine(JSON.stringify({ id, error: { code: -32603, message: 'Model quota exhausted' } }))
+      await done(session)
+      assert.equal(find(session, 'turn_completed').reason, 'quota_exhausted')
+      assert.equal(find(session, 'turn_completed').error, outstanding ? 'Model quota exhausted' : 'Model quota exhausted\nReview blocked the command.')
+      assert.deepEqual(run.provider.pendingApprovals(session), [])
+      if (outstanding) {
+        assert.equal(find(session, 'approval_resolved').approvalId, first)
+        assert.equal(find(session, 'approval_resolved').decision, 'deny')
+      }
+      await run.provider.sendInput(session, 'Continue.')
+      await until('second approval', () => session.events.filter((e) => e.type === 'approval_requested').length === 2)
+      assert.equal(run.provider.resolveApproval(session, first, 'deny', 'Stale denial.'), false)
+      assert.equal(run.provider.pendingApprovals(session).length, 1)
+      assert.ok(run.provider.resolveApproval(session, run.provider.pendingApprovals(session)[0], 'deny', 'Current denial.'))
+      await done(session, 2)
+      const end = session.events.filter((e) => e.type === 'turn_completed').at(-1)!
+      assert.deepEqual([end.reason, end.error], ['permission_denied', 'Current denial.'])
+    } finally { run.stop() }
+  })
+}
+
+for (const named of [false, true]) {
+  test(`Oh My Pi reuses a deferred allow for the ${named ? 'named' : 'single open'} tool’s confirmation`, async (t) => {
+    const form = { ...confirm, params: { ...confirm.params, ...(named ? { toolCallId: 'retry' } : {}) } }
+    const run = fake(scenarioFile(t, { turns: [[permission('initial'), { waitCancel: true }], [permission('retry'), form]] }), OMP)
+    try {
+      const session = await spawn(run, 'auto-gemini-3')
+      await until('initial approval', () => run.provider.pendingApprovals(session).length === 1)
+      const [id] = run.provider.pendingApprovals(session)
+      assert.ok(run.provider.resolveApproval(session, id, 'defer'))
+      assert.equal(await session.stop(run.provider, 'host'), 'graceful')
+      assert.ok(run.provider.settleDeferred(session, id, 'allow'))
+      await run.provider.sendInput(session, 'Continue.')
+      await done(session, 2)
+      assert.deepEqual(approvalAnswers(run), ['no', 'yes', true])
+      assert.equal(session.events.filter((e) => e.type === 'approval_requested').length, 1)
+    } finally { run.stop() }
+  })
+}
+
+test('OpenCode YOLO rejects a nested task when agent config overrides the deny with ask', async (t) => {
+  const task = permission('nested')
+  const requestedTask = { ...task, params: { ...task.params, toolCall: { toolCallId: 'nested', kind: 'other', title: 'Task: explore', rawInput: { subagent_type: 'explore' } } } }
+  const run = fake(scenarioFile(t, { turns: [[requestedTask]] }), OPENCODE)
+  try {
+    const session = await spawn(run, 'auto-gemini-3', undefined, true)
+    await done(session)
+    assert.deepEqual(approvalAnswers(run), ['no'])
+    assert.equal(find(session, 'approval_requested'), undefined)
+    assert.equal(find(session, 'turn_completed').reason, 'permission_denied')
+  } finally { run.stop() }
+})
+
+test('an ACP denial followed by new text or a new tool call ends normally', async (t) => {
+  const tool = { update: { sessionUpdate: 'tool_call', toolCallId: 'next', kind: 'read', title: 'Read file', status: 'completed' } }
+  const run = fake(scenarioFile(t, {
+    turns: [[permission('first'), agentText('Tried another way.')], [permission('second'), tool]],
+  }))
+  try {
+    const session = await spawn(run, 'auto-gemini-3')
+    for (const n of [1, 2]) {
+      if (n === 2) await run.provider.sendInput(session, 'Try another way.')
+      await until('approval', () => run.provider.pendingApprovals(session).length === 1)
+      assert.ok(run.provider.resolveApproval(session, run.provider.pendingApprovals(session)[0], 'deny'))
+      await done(session, n)
+      const end = session.events.filter((e) => e.type === 'turn_completed').at(-1)!
+      assert.deepEqual([end.status, end.reason, end.error], ['completed', 'end_turn', undefined])
+    }
+  } finally { run.stop() }
+})
+
+for (const form of [false, true]) {
+  for (const decision of ['allow', 'allow_session', 'deny'] as const) {
+    test(`ACP ${form ? 'confirmation' : 'permission'} defer settles as ${decision}`, async (t) => {
+      const action = (id: string) => form ? confirm : permission(id)
+      const run = fake(scenarioFile(t, { turns: [[action('initial'), { waitCancel: true }], [action('retry'), action('again')]] }))
+      try {
+        const session = await spawn(run, 'auto-gemini-3')
+        await until('initial approval', () => run.provider.pendingApprovals(session).length === 1)
+        const [id] = run.provider.pendingApprovals(session)
+        assert.ok(run.provider.resolveApproval(session, id, 'defer', 'Review this action.'))
+        assert.deepEqual([find(session, 'approval_resolved').approvalId, find(session, 'approval_resolved').decision], [id, 'deny'])
+        assert.equal(await session.stop(run.provider, 'host'), 'graceful')
+        const end = find(session, 'turn_completed')
+        assert.deepEqual([end.status, end.reason, end.error], ['interrupted', 'interrupted', undefined])
+        assert.ok(!run.provider.settleDeferred(newSession(run.dir, 'auto-gemini-3'), id, decision))
+        assert.ok(run.provider.settleDeferred(session, id, decision))
+        assert.ok(!run.provider.settleDeferred(session, id, decision))
+        await run.provider.sendInput(session, 'Try again.')
+        const remaining = decision === 'allow_session' ? 0 : decision === 'allow' ? 1 : 2
+        for (let i = 0; i < remaining; i++) {
+          await until('retry approval', () => run.provider.pendingApprovals(session).length === 1)
+          assert.ok(run.provider.resolveApproval(session, run.provider.pendingApprovals(session)[0], 'deny'))
+        }
+        await done(session, 2)
+        const yes = form ? true : 'yes'
+        const no = form ? false : 'no'
+        assert.deepEqual(approvalAnswers(run), [no, decision === 'deny' ? no : yes, decision === 'allow_session' ? yes : no])
+      } finally { run.stop() }
+    })
+  }
+}
+
+test('ACP defer refuses the call and leaves the turn outcome to the daemon', async (t) => {
+  const run = fake(scenarioFile(t, { turns: [[permission('initial')]] }))
+  try {
+    const session = await spawn(run, 'auto-gemini-3')
+    await until('approval', () => run.provider.pendingApprovals(session).length === 1)
+    const [id] = run.provider.pendingApprovals(session)
+    assert.ok(run.provider.resolveApproval(session, id, 'defer', 'Review this action.'))
+    await done(session)
+    const end = find(session, 'turn_completed')
+    assert.deepEqual([end.status, end.reason, end.error], ['completed', 'end_turn', undefined])
+    assert.deepEqual(approvalAnswers(run), ['no'])
+    run.provider.disposeSession(session)
+    assert.ok(!run.provider.settleDeferred(session, id, 'allow'))
+  } finally { run.stop() }
+})
+
+for (const spec of [OPENCODE, OMP, GEMINI]) {
+  test(`${spec.displayName} yolo stays local to a session and keeps questions`, async (t) => {
+    const native = spec === GEMINI
+    const model = 'auto-gemini-3'
+    const modes = { currentModeId: 'default', availableModes: [{ id: 'default' }, { id: 'yolo' }] }
+    const turn = [{ ...permission('first'), skipInYolo: true }, confirm, question]
+    const run = fake(scenarioFile(t, {
+      initialize: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+      newSession: { result: { sessionId: 'ses_1', models: { currentModelId: model }, modes } },
+      uniqueSessions: true,
+      turns: [turn, [permission('regular')], turn],
+    }), spec)
+    try {
+      const yolo = await spawn(run, model, undefined, true)
+      const answerQuestion = async (n: number) => {
+        await until('question', () => run.provider.pendingQuestions(yolo).length === 1)
+        const [id] = run.provider.pendingQuestions(yolo)
+        assert.ok(await run.provider.answerQuestion(yolo, id, { color: ['Blue'] }, false))
+        await done(yolo, n)
+      }
+      await answerQuestion(1)
+      const regular = await spawn(run, model)
+      await until('regular approval', () => run.provider.pendingApprovals(regular).length === 1)
+      assert.ok(run.provider.resolveApproval(regular, run.provider.pendingApprovals(regular)[0], 'deny'))
+      await done(regular)
+      assert.equal(find(regular, 'turn_completed').error, 'The user denied permission.')
+      assert.equal(run.provider.capabilities.yolo, true)
+      assert.equal((yolo.nativeRef as any).yolo, true)
+      run.provider.disposeSession(yolo)
+      await run.provider.attach(yolo, yolo.nativeRef)
+      await run.provider.sendInput(yolo, 'Continue.')
+      await answerQuestion(2)
+      assert.equal(find(yolo, 'approval_requested'), undefined)
+      assert.deepEqual(approvalAnswers(run), native ? [true, 'no', true] : ['yes', true, 'no', 'yes', true])
+      assert.deepEqual(run.sent().filter((m) => m.method === 'session/set_mode').map((m) => m.params), native ? [
+        { sessionId: 'ses_1_1', modeId: 'yolo' }, { sessionId: 'ses_1_1', modeId: 'yolo' },
+      ] : [])
+    } finally { run.stop() }
+  })
 }
 
 test('ACP stop reasons map to end reasons on every turn', async (t) => {
@@ -604,7 +841,7 @@ test('an ACP app ignoring cancel is force stopped with an interrupted end reason
   } finally { run.stop() }
 })
 
-test('a denial followed by refusal reports permission_denied and preserves the denial reason', async (t) => {
+test('a denial followed by refusal reports refusal and preserves the denial reason', async (t) => {
   const scenario = JSON.parse(fs.readFileSync(path.join(HERE, 'fixtures', 'acp', 'opencode-reject.json'), 'utf8'))
   const change = (value: any) => {
     if (!value || typeof value !== 'object') return
@@ -618,8 +855,8 @@ test('a denial followed by refusal reports permission_denied and preserves the d
     await until('approval', () => !!find(s, 'approval_requested'))
     run.provider.resolveApproval(s, find(s, 'approval_requested').approvalId, 'deny', 'Do not run it.')
     await done(s)
-    assert.equal(find(s, 'turn_completed').reason, 'permission_denied')
-    assert.equal(find(s, 'turn_completed').error, 'Do not run it.')
+    assert.equal(find(s, 'turn_completed').reason, 'refusal')
+    assert.match(find(s, 'turn_completed').error, /\nDo not run it\.$/)
   } finally { run.stop() }
 })
 

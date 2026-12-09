@@ -119,7 +119,189 @@ test('allow_session and deny map onto codex replies', async (t) => {
     const approval = await firstApproval(session)
     assert.strictEqual(adapter.resolveApproval(session, approval.approvalId, decision), true)
     assert.strictEqual((await untilAnswer(logFile)).result.decision, reply)
+    await until('turn ended', () => session.events.some((e) => e.type === 'turn_completed'))
+    assert.equal(session.events.find((e) => e.type === 'turn_completed')?.status, 'completed')
   }
+})
+
+test('Codex matches deferred commands, file changes, and permissions across turns', async (t) => {
+  for (const kind of ['commandExecution', 'fileChange', 'permissions']) {
+    for (const decision of ['allow', 'allow_session', 'deny'] as const) {
+      await t.test(`${kind} ${decision}`, async (t) => {
+        process.env.BITFROST_FAKE_CODEX_RETRY = kind
+        t.after(() => delete process.env.BITFROST_FAKE_CODEX_RETRY)
+        const { adapter, logFile } = start(t)
+        const session = await spawn(adapter)
+        const approvals = () => session.events.filter((e) => e.type === 'approval_requested')
+        const ends = () => session.events.filter((e) => e.type === 'turn_completed')
+        const original = (await firstApproval(session)).approvalId
+        assert.equal(adapter.resolveApproval(session, original, 'defer', 'Wait for the lead.'), true)
+        await session.stop(adapter, 'host', { preserveQueue: true })
+        assert.equal(ends()[0].status, 'interrupted')
+        assert.equal(session.events.find((e) => e.type === 'approval_resolved')?.decision, 'deny')
+        assert.equal(adapter.settleDeferred(session, original, decision), true)
+        assert.equal(adapter.settleDeferred(session, original, decision), false)
+        await session.deliver(adapter, 'Retry.', 'queue')
+        if (decision !== 'allow_session') {
+          await until('retry approval', () => approvals().length === 2)
+          const retry = approvals()[1]
+          assert.equal(retry.itemId, decision === 'allow' ? 'second' : 'first')
+          adapter.resolveApproval(session, retry.approvalId, 'deny', 'The lead blocked this.')
+        }
+        await until('retry ended', () => ends().length === 2)
+        const end = ends()[1]
+        if (decision === 'allow_session') {
+          assert.equal(approvals().length, 1)
+          assert.equal(end.status, 'completed')
+        } else {
+          assert.deepEqual([end.status, end.reason, end.error], ['failed', 'permission_denied', 'The lead blocked this.'])
+        }
+        const replies = readLog(logFile).filter((e) => e.responseTo !== undefined)
+        const refused = kind === 'permissions' ? { permissions: {}, scope: 'turn' } : { decision: 'decline' }
+        const allowed = kind === 'permissions' ? { permissions: { network: { enabled: true } }, scope: 'turn' } : { decision: 'accept' }
+        assert.deepEqual(replies.map((e) => e.result), [refused, ...(decision === 'allow' ? [allowed, refused] : decision === 'allow_session' ? [allowed, allowed] : [refused])])
+      })
+    }
+  }
+})
+
+test('Codex uses a deferred allow for a retry in the live turn', async (t) => {
+  const threadId = 'thr1'
+  const turn = { id: 'turn1' }
+  const params = { threadId, turnId: turn.id }
+  const started = { method: 'turn/started', params: { threadId, turn } }
+  const command = (id: string) => ({
+    id, method: 'item/commandExecution/requestApproval',
+    params: { ...params, itemId: id, command: 'printf retry' },
+  })
+  // The question holds the retry until the lead's answer is steered in.
+  process.env.BITFROST_FAKE_CODEX_TURNS = JSON.stringify([
+    [started, command('original')],
+    [started, {
+      id: 'question-rpc', method: 'item/tool/requestUserInput',
+      params: { ...params, itemId: 'question', questions: [{ id: 'retry', question: 'Ready to retry?' }] },
+    }, command('retry'), {
+      method: 'turn/completed', params: { threadId, turn: { ...turn, status: 'completed' } },
+    }],
+  ])
+  t.after(() => delete process.env.BITFROST_FAKE_CODEX_TURNS)
+
+  const { adapter, logFile } = start(t)
+  const session = await spawn(adapter)
+  const { approvalId } = await firstApproval(session)
+  assert.equal(adapter.resolveApproval(session, approvalId, 'defer'), true)
+  assert.equal(await session.stop(adapter, 'host', { preserveQueue: true }), 'graceful')
+
+  assert.equal((await session.deliver(adapter, 'Continue.')).delivery, 'started')
+  await until('a question in the live turn', () => adapter.pendingQuestions(session).length === 1)
+  const liveTurn = session.activeTurnId
+  assert.ok(liveTurn)
+  assert.equal(adapter.settleDeferred(session, approvalId, 'allow'), true)
+  assert.equal((await session.deliver(adapter, 'You can retry the command.')).delivery, 'steered')
+  assert.equal(session.activeTurnId, liveTurn)
+  const [questionId] = adapter.pendingQuestions(session)
+  assert.equal(await adapter.answerQuestion(session, questionId, { retry: ['Yes'] }, false), true)
+
+  const end = () => session.events.filter((e) => e.type === 'turn_completed').find((e) => e.turnId === liveTurn)
+  await until('the live retry result', () => !!end() || adapter.pendingApprovals(session).length > 0)
+  assert.deepEqual(session.events.filter((e) => e.type === 'approval_requested').map((e) => e.approvalId), [approvalId])
+  assert.equal(end()?.status, 'completed')
+  assert.equal(session.events.filter((e) => e.type === 'turn_started').length, 2)
+  assert.deepEqual(readLog(logFile).find((e) => e.responseTo === 'retry')?.result, { decision: 'accept' })
+})
+
+function approvalTurns(t: any, turns: { command?: string | null; status?: string; error?: object }[]) {
+  process.env.BITFROST_FAKE_CODEX_TURNS = JSON.stringify(turns.map(({ command, status = 'completed', error }) => [
+    { method: 'turn/started', params: { threadId: 'thr1', turn: { id: 'turn1' } } },
+    ...(command === undefined ? [] : [{
+      id: 'approval-rpc', method: 'item/commandExecution/requestApproval',
+      params: { threadId: 'thr1', turnId: 'turn1', itemId: 'command', command },
+    }]),
+    { method: 'turn/completed', params: { threadId: 'thr1', turn: { id: 'turn1', status, error } } },
+  ]))
+  t.after(() => delete process.env.BITFROST_FAKE_CODEX_TURNS)
+  return start(t)
+}
+
+test('Codex keeps classified errors after a denial', async (t) => {
+  for (const [code, reason] of [['usageLimitExceeded', 'quota_exhausted'], ['rateLimitExceeded', 'rate_limited'], ['unauthorized', 'auth'], ['other', 'permission_denied']]) {
+    await t.test(reason, async (t) => {
+      const { adapter } = approvalTurns(t, [{ command: 'printf ok', status: 'failed', error: { codexErrorInfo: code, message: 'Provider error.' } }])
+      const session = await spawn(adapter)
+      adapter.resolveApproval(session, (await firstApproval(session)).approvalId, 'deny', 'The lead refused.')
+      await until('turn end', () => session.events.some((e) => e.type === 'turn_completed'))
+      const end = session.events.find((e) => e.type === 'turn_completed')
+      assert.equal(end?.reason, reason)
+      assert.equal(end?.error, reason === 'permission_denied' ? 'The lead refused.' : 'Provider error.\nThe lead refused.')
+    })
+  }
+})
+
+test('Codex cannot settle an unkeyed deferral', async (t) => {
+  const { adapter } = approvalTurns(t, [{ command: null }])
+  const session = await spawn(adapter)
+  const { approvalId } = await firstApproval(session)
+  assert.equal(adapter.resolveApproval(session, approvalId, 'defer'), true)
+  assert.equal(adapter.settleDeferred(session, approvalId, 'allow'), false)
+  await until('turn end', () => session.events.some((e) => e.type === 'turn_completed'))
+})
+
+test('Codex allows a surprise approval request in YOLO', async (t) => {
+  const { adapter, logFile } = approvalTurns(t, [{ command: 'printf ok' }])
+  const session = await spawn(adapter, { yolo: true })
+  assert.equal((await untilAnswer(logFile)).result.decision, 'accept')
+  await until('turn end', () => session.events.some((e) => e.type === 'turn_completed'))
+  assert.equal(session.events.some((e) => e.type === 'approval_requested'), false)
+})
+
+test('Codex discards an unused settled allow after its next turn', async (t) => {
+  const command = 'printf retry'
+  const { adapter } = approvalTurns(t, [{ command }, {}, { command }])
+  const session = await spawn(adapter)
+  const ends = () => session.events.filter((e) => e.type === 'turn_completed')
+  const { approvalId } = await firstApproval(session)
+  assert.equal(adapter.resolveApproval(session, approvalId, 'defer'), true)
+  await until('first turn end', () => ends().length === 1)
+  assert.equal(adapter.settleDeferred(session, approvalId, 'allow'), true)
+  await session.deliver(adapter, 'Do something else.', 'queue')
+  await until('second turn end', () => ends().length === 2)
+  await session.deliver(adapter, 'Retry.', 'queue')
+  await until('fresh approval', () => adapter.pendingApprovals(session).length === 1)
+  const [fresh] = adapter.pendingApprovals(session)
+  assert.notEqual(fresh, approvalId)
+  adapter.resolveApproval(session, fresh, 'deny')
+  await until('third turn end', () => ends().length === 3)
+})
+
+test('Codex native YOLO keeps questions and disables agents and goals on start and resume', async (t) => {
+  process.env.BITFROST_FAKE_CODEX_YOLO = '1'
+  t.after(() => delete process.env.BITFROST_FAKE_CODEX_YOLO)
+  const { adapter, logFile } = start(t)
+  const session = await spawn(adapter, { yolo: true, sandbox: 'read-only', autoReview: false })
+  for (const turn of [1, 2]) {
+    await until('question', () => adapter.pendingQuestions(session).length === 1)
+    const [id] = adapter.pendingQuestions(session)
+    assert.equal(await adapter.answerQuestion(session, id, { color: ['Blue'] }, false), true)
+    await until('turn ended', () => session.events.filter((e) => e.type === 'turn_completed').length === turn)
+    if (turn === 1) {
+      await until('archive', () => session.nativeRef.archived === true)
+      await session.deliver(adapter, 'Continue.', 'queue')
+    }
+  }
+  assert.equal(session.nativeRef.yolo, true)
+  assert.equal(session.events.some((e) => e.type === 'approval_requested'), false)
+  const settings = readLog(logFile).filter((e) => ['thread/start', 'thread/resume'].includes(e.method))
+  assert.equal(settings.length, 2)
+  for (const { params } of settings) {
+    assert.equal(params.sandbox, 'danger-full-access')
+    assert.equal(params.approvalPolicy, 'never')
+    assert.equal(params.approvalsReviewer, undefined)
+    assert.equal(params.config['features.multi_agent'], false)
+    assert.equal(params.config['features.multi_agent_v2'], false)
+    assert.equal(params.config['features.goals'], false)
+    assert.equal(params.config['features.default_mode_request_user_input'], true)
+  }
+  assert.deepEqual(readLog(logFile).filter((e) => e.responseTo === 'question-rpc').map((e) => e.result), Array(2).fill({ answers: { color: { answers: ['Blue'] } } }))
 })
 
 test('thread/start carries the approvals reviewer asked for', async (t) => {

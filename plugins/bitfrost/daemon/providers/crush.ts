@@ -14,10 +14,10 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { Decision, EndReason, Question } from '../events.ts'
+import type { ApprovalDecision, Decision, EndReason, Question } from '../events.ts'
 import type { HarnessModel, Provider, ProviderCapabilities, ProviderEnv, ProviderFactory, SpawnRequest } from '../provider.ts'
 import type { Session } from '../session.ts'
-import { blankTool, claudeTool, describeAction, grantKeyOf, objectOf, unifiedDiff, vendorOf, type ToolCall } from './acp-shapes.ts'
+import { ApprovalGrants, blankTool, claudeTool, classifyProviderError, describeAction, grantKeyOf, grantsFor, objectOf, unifiedDiff, vendorOf, type ToolCall } from './acp-shapes.ts'
 
 type Json = any
 
@@ -28,6 +28,7 @@ const HOOK_TIMEOUT_S = 7 * 24 * 3600
 // Tools that can change things. The hook asks about each one itself, since another
 // hook's allow would otherwise skip Crush's own prompt.
 export const HOOK_MATCHER = '^(bash|sourcegraph|edit|multiedit|write|fetch|agentic_fetch|download|lsp_rename|lsp_replace_symbol|mcp_.*)$'
+const HOOK_TOOLS = new RegExp(HOOK_MATCHER)
 const WORKSPACE_SCOPE = 1
 const START_MS = 20_000
 const READY_MS = 30_000
@@ -79,20 +80,21 @@ type Opening = { backend: Backend | null; aborted: boolean }
 
 type Msg = { reasoning: string; text: string; spentReasoning: number; spentText: number }
 
-type Tool = { name: string; input: Json; started: boolean; done: boolean; oldContent?: string | null }
+type Tool = { name: string; input: Json; started: boolean; done: boolean; oldContent?: string | null; hookKey?: string }
 
 type Turn = {
   id: string
   runId: string
   cancelled: boolean
   wrongModel: string | null
-  denied: { reason: string } | null
+  denied: string | null
   error: string | null
   finish: string | null
   ending: boolean
   finalText: string
   msgs: Map<string, Msg>
   tools: Map<string, Tool>
+  openHooks: Map<string, Set<string>>
   items: number
   usageMessage?: string
   usage?: { requestId: string; inputTokens: number; outputTokens: number }
@@ -108,21 +110,25 @@ type State = {
   provider: string
   model: string
   canAsk: boolean
+  yolo: boolean
   intro: string | null
   todos: string
   closed: Set<string>
   dead: boolean
   turn: Turn | null
-  grants: Set<string>
+  grants: ApprovalGrants
+  pending: Map<string, Pending>
+  permissionIds: Map<string, Set<string>>
 }
 
 type Pending =
-  | { kind: 'permission'; session: Session; request: Json; grantKey: string }
-  | { kind: 'hook'; session: Session; resolve: (reply: Json) => void; grantKey: string }
-  | { kind: 'question'; session: Session; request: Json }
+  | { kind: 'permission'; request: Json; grantKey: string }
+  | { kind: 'hook'; resolve: (reply: Json) => void; grantKey: string }
+  | { kind: 'question'; request: Json }
 
 const allow = () => ({ decision: 'allow' })
 const deny = (reason: string) => ({ decision: 'deny', reason })
+const hookKeyOf = (tool: string, input: Json) => `${tool}:${JSON.stringify(input)}`
 const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 const parse = (text: unknown): Json => {
@@ -184,13 +190,6 @@ function claudeShape(name: string, input: Json): { name: string; input: Json } {
   return claudeTool(t.kind, name, t.rawInput) ?? { name, input: objectOf(input) }
 }
 
-function endReason(error: string): EndReason {
-  if (/quota|insufficient|billing|credit|payment/i.test(error)) return 'quota_exhausted'
-  if (/rate.?limit|\b429\b|too many requests/i.test(error)) return 'rate_limited'
-  if (/unauthori[sz]ed|\b401\b|\b403\b|api key|authenticat|forbidden/i.test(error)) return 'auth'
-  return 'error'
-}
-
 export function modelsOf(cfg: Json): HarnessModel[] {
   const large = cfg?.models?.large
   const out: HarnessModel[] = []
@@ -225,7 +224,7 @@ function splitModel(full: string): [string, string] {
 export class CrushProvider implements Provider {
   readonly id = 'crush'
   readonly displayName = 'Crush'
-  readonly capabilities: ProviderCapabilities = { steer: false, autoReview: false, questions: true, gates: 'all' }
+  readonly capabilities: ProviderCapabilities = { steer: false, autoReview: false, questions: true, gates: 'all', yolo: true }
   readonly location: string
   private launch: CrushLaunch
   private log: (msg: string) => void
@@ -240,7 +239,7 @@ export class CrushProvider implements Provider {
   private backends = new Set<Backend>()
   private states = new Map<string, State>()
   private byToken = new Map<string, State>()
-  private pending = new Map<string, Pending>()
+  private approvalGrants = new WeakMap<Session, ApprovalGrants>()
   private opening = new Map<Session, Opening>()
 
   constructor(launch: CrushLaunch, opts: CrushOptions) {
@@ -474,19 +473,20 @@ export class CrushProvider implements Provider {
       throw e
     }
     session.info.id = id
-    const st = this.track(session, b, token, sid, req.cwd, req.model, !!req.canAskUser, req.developerInstructions ?? null)
+    const st = this.track(session, b, token, sid, req.cwd, req.model, { canAsk: !!req.canAskUser, yolo: req.yolo === true, intro: req.developerInstructions ?? null })
     session.info.effort = req.effort ?? null
-    session.setNativeRef({ dataDir, crushSessionId: sid, canAsk: st.canAsk })
+    session.setNativeRef({ dataDir, crushSessionId: sid, canAsk: st.canAsk, yolo: st.yolo })
     session.acceptInput(req.prompt, 'started')
     this.runTurn(st, req.prompt)
     return id
   }
 
-  private track(session: Session, b: Backend, token: string, sid: string, cwd: string, full: string, canAsk: boolean, intro: string | null): State {
+  private track(session: Session, b: Backend, token: string, sid: string, cwd: string, full: string, opts: Pick<State, 'canAsk' | 'yolo' | 'intro'>): State {
     const [provider, model] = splitModel(full)
     const st: State = {
-      session, backend: b, token, sid, sessions: new Set([sid]), cwd, provider, model, canAsk, intro,
-      todos: '[]', closed: new Set(), dead: false, turn: null, grants: new Set(),
+      session, backend: b, token, sid, sessions: new Set([sid]), cwd, provider, model, ...opts,
+      todos: '[]', closed: new Set(), dead: false, turn: null, grants: grantsFor(this.approvalGrants, session),
+      pending: new Map(), permissionIds: new Map(),
     }
     this.states.set(session.info.id, st)
     this.byToken.set(token, st)
@@ -523,7 +523,7 @@ export class CrushProvider implements Provider {
       this.stopBackend(b)
       throw new Error(`Crush can't reopen this session: ${(e as Error).message}`)
     }
-    const st = this.track(session, b, token, String(ref.crushSessionId), session.info.cwd, session.info.model, !!ref.canAsk, null)
+    const st = this.track(session, b, token, String(ref.crushSessionId), session.info.cwd, session.info.model, { canAsk: !!ref.canAsk, yolo: ref.yolo === true, intro: null })
     st.todos = JSON.stringify(saved?.todos ?? [])
   }
 
@@ -550,6 +550,7 @@ export class CrushProvider implements Provider {
   }
 
   dispose() {
+    this.approvalGrants = new WeakMap()
     for (const st of this.states.values()) st.session.dropInputs()
     for (const session of this.opening.keys()) this.abortOpening(session)
     for (const b of [...this.backends]) {
@@ -560,12 +561,13 @@ export class CrushProvider implements Provider {
   }
 
   disposeSession(session: Session) {
+    this.approvalGrants.delete(session)
     session.dropInputs()
     this.abortOpening(session)
     const st = this.stateOf(session)
     if (!st) return
     this.cancelTurn(st)
-    this.dropPending(session)
+    this.dropPending(st)
     st.turn = null
     this.forget(st)
     this.stopBackend(st.backend)
@@ -578,26 +580,31 @@ export class CrushProvider implements Provider {
   }
 
   private stateOf(session: Session): State | undefined {
-    return this.states.get(session.info.id)
+    const st = this.states.get(session.info.id)
+    return st?.session === session ? st : undefined
   }
 
   private onGone(st: State, why: string) {
     if (st.dead) return
     this.forget(st)
-    this.dropPending(st.session, false)
+    this.dropPending(st, false)
     const turn = st.turn
-    if (turn) this.flushUsage(st, turn)
+    if (turn) {
+      st.grants.turnEnded()
+      this.flushUsage(st, turn)
+    }
     st.turn = null
     st.session.detach()
     if (turn?.cancelled) {
       this.flushAll(st, turn)
       st.session.push({ type: 'turn_completed', turnId: turn.id, status: turn.wrongModel ? 'failed' : 'interrupted', reason: turn.wrongModel ? 'wrong_model' : 'interrupted', finalText: turn.finalText })
-    } else if (turn) st.session.push({ type: 'session_failed', error: `Crush ${why}` })
+    } else if (turn) st.session.push({ type: 'session_failed', error: `Crush ${why}${turn.denied ? `\n${turn.denied}` : ''}` })
   }
 
 
   private runTurn(st: State, text: string) {
-    const turn: Turn = { id: `crush_${randomUUID()}`, runId: randomUUID(), cancelled: false, wrongModel: null, denied: null, error: null, finish: null, ending: false, finalText: '', msgs: new Map(), tools: new Map(), items: 0 }
+    const turn: Turn = { id: `crush_${randomUUID()}`, runId: randomUUID(), cancelled: false, wrongModel: null, denied: null, error: null, finish: null, ending: false, finalText: '', msgs: new Map(), tools: new Map(), openHooks: new Map(), items: 0 }
+    st.grants.turnStarted()
     st.turn = turn
     st.session.push({ type: 'turn_started', turnId: turn.id })
     // Crush has no per-session system prompt, so the instructions lead the first message.
@@ -608,9 +615,10 @@ export class CrushProvider implements Provider {
 
   private cancelTurn(st: State) {
     const turn = st.turn
-    if (!turn || turn.cancelled || turn.ending) return
+    if (!turn || turn.cancelled || (turn.ending && !st.pending.size)) return
     turn.cancelled = true
-    this.dropPending(st.session)
+    this.dropPending(st)
+    if (turn.ending) return
     this.ws(st.backend, 'POST', `/agent/sessions/${st.sid}/cancel`).catch((e) => this.log(`crush: cancel failed: ${e.message}`))
     // Never leave a run going that BitFrost thinks has stopped.
     const timer = setTimeout(() => {
@@ -619,53 +627,56 @@ export class CrushProvider implements Provider {
     timer.unref()
   }
 
-  private dropPending(session: Session, answer = true) {
-    for (const [id, p] of this.pending) {
-      if (p.session !== session) continue
-      this.pending.delete(id)
+  private dropPending(st: State, answer = true) {
+    st.permissionIds.clear()
+    for (const [id, p] of st.pending) {
+      st.pending.delete(id)
       if (p.kind === 'hook') p.resolve(deny('The task was stopped.'))
-      else if (p.kind === 'question' && answer) {
-        const st = this.stateOf(session)
-        if (st) this.ws(st.backend, 'POST', '/questions/cancel').catch(() => {})
-      }
-      if (p.kind !== 'question') session.push({ type: 'approval_resolved', approvalId: id, decision: 'deny' })
+      else if (p.kind === 'question' && answer) this.ws(st.backend, 'POST', '/questions/cancel').catch(() => {})
+      if (p.kind !== 'question') st.session.push({ type: 'approval_resolved', approvalId: id, decision: 'deny' })
     }
   }
 
   private endTurn(st: State, turn: Turn, rc: Json, error: string | null) {
     if (st.turn !== turn) return
-    this.dropPending(st.session)
+    this.dropPending(st)
+    st.grants.turnEnded()
     this.flushAll(st, turn)
     const text = typeof rc.text === 'string' ? rc.text.trim() : ''
     if (text && text !== turn.finalText) {
+      const streamed = turn.msgs.get(rc.message_id)?.text.trim()
+      if (text !== streamed) turn.denied = null
       turn.finalText = text
       st.session.push({ type: 'text', itemId: `${rc.message_id || turn.id}:${++turn.items}`, text })
     }
     for (const id of turn.msgs.keys()) st.closed.add(id)
     for (const id of turn.tools.keys()) st.closed.add(id)
     if (rc.message_id) st.closed.add(String(rc.message_id))
-    const cancelled = turn.cancelled || !!rc.cancelled
+    const cancelled = turn.cancelled || rc.cancelled
     const failure = error ?? (rc.error ? String(rc.error) : null) ?? turn.error
+    const failureReason = failure ? classifyProviderError(failure) : 'error'
     const finish = turn.finish
     let status: 'completed' | 'interrupted' | 'failed'
     let reason: EndReason
     let why: string | null = null
     if (turn.wrongModel) {
       [status, reason, why] = ['failed', 'wrong_model', `Crush switched to ${turn.wrongModel} instead of ${st.provider}/${st.model}; stopped it`]
-    } else if (cancelled) {
-      [status, reason] = ['interrupted', 'interrupted']
-    } else if (failure) {
-      [status, reason, why] = ['failed', endReason(failure), failure]
-    } else if (turn.denied) {
-      // Crush ends its turn when a permission is denied.
-      [status, reason, why] = ['failed', 'permission_denied', turn.denied.reason]
+    } else if (failureReason !== 'error') {
+      [status, reason, why] = ['failed', failureReason, failure]
     } else if (finish === 'max_tokens') {
       [status, reason, why] = ['failed', 'max_tokens', 'it reached its output limit']
     } else if (finish === 'content_filter') {
       [status, reason, why] = ['failed', 'refusal', 'the model refused to continue']
+    } else if (turn.denied) {
+      [status, reason, why] = ['failed', 'permission_denied', turn.denied]
+    } else if (cancelled) {
+      [status, reason] = ['interrupted', 'interrupted']
+    } else if (failure) {
+      [status, reason, why] = ['failed', failureReason, failure]
     } else {
       [status, reason] = ['completed', 'end_turn']
     }
+    if (turn.denied && reason !== 'permission_denied') why = [why, turn.denied].filter(Boolean).join('\n')
     st.turn = null
     st.session.push({ type: 'turn_completed', turnId: turn.id, status, reason, finalText: turn.finalText, ...(why ? { error: why } : {}) })
   }
@@ -676,7 +687,7 @@ export class CrushProvider implements Provider {
     const p = ev?.payload?.payload ?? {}
     switch (ev?.type) {
       case 'message':
-        return this.onMessage(st, ev.payload?.type, p)
+        return this.onMessage(st, p)
       case 'session':
         return this.onSession(st, p)
       case 'permission_request':
@@ -723,7 +734,7 @@ export class CrushProvider implements Provider {
     st.session.push({ type: 'plan', entries: (s.todos ?? []).map((t: Json) => ({ content: String(t.content ?? ''), status: String(t.status ?? 'pending') })) })
   }
 
-  private onMessage(st: State, change: string, m: Json) {
+  private onMessage(st: State, m: Json) {
     if (!st.sessions.has(m.session_id) || st.closed.has(m.id)) return
     const turn = st.turn
     if (m.role === 'assistant') this.checkModel(st, m)
@@ -733,7 +744,6 @@ export class CrushProvider implements Provider {
         this.flushUsage(st, turn)
         turn.usageMessage = String(m.id)
       }
-      if (change === 'created') turn.denied = null
       return this.onAssistant(st, turn, m)
     }
     if (m.role === 'tool') for (const part of m.parts ?? []) if (part?.type === 'tool_result') this.finishTool(st, turn, part.data ?? {})
@@ -751,6 +761,7 @@ export class CrushProvider implements Provider {
   private onAssistant(st: State, turn: Turn, m: Json) {
     let msg = turn.msgs.get(m.id)
     if (!msg) turn.msgs.set(m.id, (msg = { reasoning: '', text: '', spentReasoning: 0, spentText: 0 }))
+    const previousText = msg.text
     for (const part of m.parts ?? []) {
       const d = part?.data ?? {}
       switch (part?.type) {
@@ -762,11 +773,17 @@ export class CrushProvider implements Provider {
           msg.text = String(d.text ?? '')
           st.session.live = { activity: 'responding', partialText: msg.text, updatedAt: Date.now() }
           break
-        case 'tool_call':
+        case 'tool_call': {
+          const id = String(d.id ?? '')
+          if (id && !turn.tools.has(id)) {
+            turn.denied = null
+            this.toolOf(turn, id, String(d.name ?? 'tool'))
+          }
           if (!d.finished) break
           this.flush(st, turn, m.id, msg)
           this.startTool(st, turn, d)
           break
+        }
         case 'finish':
           this.flush(st, turn, m.id, msg)
           turn.finish = String(d.reason ?? '')
@@ -774,6 +791,7 @@ export class CrushProvider implements Provider {
           break
       }
     }
+    if (turn.denied && msg.text !== previousText && /\S/.test(msg.text.startsWith(previousText) ? msg.text.slice(previousText.length) : msg.text)) turn.denied = null
   }
 
   private flush(st: State, turn: Turn, id: string, msg: Msg) {
@@ -810,7 +828,16 @@ export class CrushProvider implements Provider {
     if (!id) return
     const t = this.toolOf(turn, id, String(d.name ?? 'tool'))
     if (t.started) return
-    if (d.input !== undefined) t.input = parse(d.input)
+    if (typeof d.name === 'string') t.name = d.name
+    if (d.input !== undefined) {
+      t.input = parse(d.input)
+      if (!t.done && !t.hookKey && HOOK_TOOLS.test(t.name)) {
+        const key = t.hookKey = hookKeyOf(t.name, t.input)
+        let ids = turn.openHooks.get(key)
+        if (!ids) turn.openHooks.set(key, (ids = new Set()))
+        ids.add(id)
+      }
+    }
     if (KINDS[t.name] === 'edit' && !edits) return
     t.started = true
     if (t.name === 'bash') {
@@ -835,6 +862,10 @@ export class CrushProvider implements Provider {
     if (t.done) return
     if (!t.started && KINDS[t.name] !== 'edit') this.startTool(st, turn, { id, name: t.name })
     t.done = true
+    if (t.hookKey) {
+      const ids = turn.openHooks.get(t.hookKey)
+      if (ids?.delete(id) && !ids.size) turn.openHooks.delete(t.hookKey)
+    }
     const ok = !r.is_error
     const meta = parse(r.metadata)
     const output = String(r.content ?? '')
@@ -899,38 +930,71 @@ export class CrushProvider implements Provider {
       this.log(`crush: permission request for an unknown session ${p.session_id}; denying`)
       return this.grant(st, p, 'deny')
     }
-    if (!st.turn || st.turn.cancelled) return this.grant(st, p, 'deny')
+    const turn = st.turn
+    if (!turn || turn.cancelled) return this.grant(st, p, 'deny')
+    const itemId = String(p.tool_call_id ?? '')
+    if (itemId && !turn.tools.has(itemId)) {
+      turn.denied = null
+      this.toolOf(turn, itemId, String(p.tool_name ?? 'tool'))
+    }
+    if (st.yolo) return this.grant(st, p, 'allow')
+    const t = this.actionOf(st, p)
+    const grantKey = grantKeyOf(t, st.cwd)
+    if (st.grants.take(grantKey)) return this.grant(st, p, 'allow')
     if (!st.canAsk) {
-      st.turn.denied = { reason: `Crush asked for permission (${String(p.description || p.tool_name)}), and this task runs without asking.` }
+      turn.denied = `Crush asked for permission (${String(p.description || p.tool_name)}), and this task runs without asking.`
       return this.grant(st, p, 'deny')
     }
-    const t = this.actionOf(st, p)
-    const grantKey = grantKeyOf(t)
-    if (st.grants.has(grantKey)) return this.grant(st, p, 'allow')
     const approvalId = randomUUID()
-    this.pending.set(approvalId, { kind: 'permission', session: st.session, request: p, grantKey })
-    st.session.push({ type: 'approval_requested', approvalId, itemId: p.tool_call_id || null, ...describeAction(t, st.cwd) })
+    st.pending.set(approvalId, { kind: 'permission', request: p, grantKey })
+    if (itemId) {
+      let ids = st.permissionIds.get(itemId)
+      if (!ids) st.permissionIds.set(itemId, (ids = new Set()))
+      ids.add(approvalId)
+    }
+    st.session.push({ type: 'approval_requested', approvalId, itemId: itemId || null, ...describeAction(t, st.cwd) })
   }
 
   private onPermissionSettled(st: State, n: Json) {
     if (!n.granted && !n.denied) return
-    for (const [id, p] of this.pending) {
-      if (p.kind !== 'permission' || p.session !== st.session || p.request.tool_call_id !== n.tool_call_id) continue
-      this.pending.delete(id)
+    const itemId = String(n.tool_call_id ?? '')
+    const ids = st.permissionIds.get(itemId)
+    if (!ids) return
+    st.permissionIds.delete(itemId)
+    if (!n.granted && st.turn && !st.turn.cancelled) st.turn.denied = 'The user denied permission.'
+    for (const id of ids) {
+      st.pending.delete(id)
       st.session.push({ type: 'approval_resolved', approvalId: id, decision: n.granted ? 'allow' : 'deny' })
     }
   }
 
 
   // Show edits and writes as diffs; a write's old text is the file on disk.
-  private diffOf(st: State, tool: string, input: Json): Json[] {
-    const file = typeof input.file_path === 'string' ? path.resolve(st.cwd, input.file_path) : null
-    if (!file) return []
-    const old = (): string | null => {
-      try { return fs.statSync(file).size <= 1 << 20 ? fs.readFileSync(file, 'utf8') : '' } catch { return null }
+  private async diffOf(st: State, tool: string, input: Json): Promise<Json[]> {
+    if (typeof input.file_path !== 'string') return []
+    const file = path.resolve(st.cwd, input.file_path)
+    if (tool === 'edit' && typeof input.old_string === 'string') {
+      const missing = input.old_string === '' && await fs.promises.access(file).then(() => false, () => true)
+      return [{ type: 'diff', path: input.file_path, oldText: missing ? null : input.old_string, newText: String(input.new_string ?? '') }]
     }
-    if (tool === 'edit' && typeof input.old_string === 'string') return [{ type: 'diff', path: input.file_path, oldText: input.old_string === '' && !fs.existsSync(file) ? null : input.old_string, newText: String(input.new_string ?? '') }]
-    if (tool === 'write' && typeof input.content === 'string') return [{ type: 'diff', path: input.file_path, oldText: old(), newText: input.content }]
+    if (tool === 'write' && typeof input.content === 'string') {
+      let oldText: string | null = null
+      try {
+        const handle = await fs.promises.open(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK)
+        try {
+          const stat = await handle.stat()
+          oldText = ''
+          if (stat.isFile() && stat.size <= 1 << 20) {
+            const buffer = Buffer.allocUnsafe(stat.size)
+            const { bytesRead } = await handle.read(buffer)
+            oldText = buffer.toString('utf8', 0, bytesRead)
+          }
+        } finally {
+          await handle.close()
+        }
+      } catch { oldText = null }
+      return [{ type: 'diff', path: input.file_path, oldText, newText: input.content }]
+    }
     return []
   }
 
@@ -942,42 +1006,60 @@ export class CrushProvider implements Provider {
     if (!turn || turn.cancelled) return deny('The task was stopped.')
     const tool = String(payload?.tool_name ?? '')
     const input = objectOf(payload?.tool_input)
+    turn.denied = null
     if (tool === 'bash' && readOnlyCommand(String(input.command ?? ''))) return null
-    if (!st.canAsk) return deny('This BitFrost task runs without asking, so actions that need approval are refused.')
-    const t = toolCallOf(tool, input, { title: KINDS[tool] ? '' : tool, content: this.diffOf(st, tool, input) })
-    const grantKey = grantKeyOf(t)
-    if (st.grants.has(grantKey)) return allow()
-    const itemId = [...turn.tools].find(([, x]) => !x.done && x.name === tool && JSON.stringify(x.input) === JSON.stringify(input))?.[0] ?? null
+    if (st.yolo) return allow()
+    const t = toolCallOf(tool, input, { title: KINDS[tool] ? '' : tool })
+    const grantKey = grantKeyOf(t, st.cwd)
+    if (st.grants.take(grantKey)) return allow()
+    if (!st.canAsk) {
+      turn.denied = 'This BitFrost task runs without asking, so actions that need approval are refused.'
+      return deny(turn.denied)
+    }
+    if (tool === 'write' || tool === 'edit') {
+      t.content = await this.diffOf(st, tool, input)
+      if (st.turn !== turn || turn.cancelled || st.dead) return deny('The task was stopped.')
+    }
+    const itemId = payload.tool_call_id ?? turn.openHooks.get(hookKeyOf(tool, input))?.values().next().value ?? null
     const action = tool === 'sourcegraph'
       ? { kind: 'permissions' as const, title: `search Sourcegraph for "${String(input.query ?? '')}"`, detail: `Sends the query to sourcegraph.com.\nIn ${st.cwd}`, tool: 'WebSearch', input: { query: String(input.query ?? '') } }
       : describeAction(t, st.cwd)
     const approvalId = randomUUID()
     return new Promise((resolve) => {
-      this.pending.set(approvalId, { kind: 'hook', session: st.session, resolve, grantKey })
+      st.pending.set(approvalId, { kind: 'hook', resolve, grantKey })
       st.session.push({ type: 'approval_requested', approvalId, itemId, ...action })
     })
   }
 
   pendingApprovals(session: Session): string[] {
-    return [...this.pending].filter(([, p]) => p.kind !== 'question' && p.session === session).map(([id]) => id)
+    return [...(this.stateOf(session)?.pending ?? [])].filter(([, p]) => p.kind !== 'question').map(([id]) => id)
   }
 
   // Keep task grants here: Crush's own "allow for session" covers a whole folder.
-  resolveApproval(session: Session, approvalId: string, decision: Decision, reason?: string): boolean {
-    const p = this.pending.get(approvalId)
+  resolveApproval(session: Session, approvalId: string, decision: ApprovalDecision, reason?: string): boolean {
     const st = this.stateOf(session)
-    if (!p || p.kind === 'question' || p.session !== session || !st) return false
-    this.pending.delete(approvalId)
-    if (decision === 'allow_session') st.grants.add(p.grantKey)
+    const p = st?.pending.get(approvalId)
+    if (!st || !p || p.kind === 'question') return false
+    st.pending.delete(approvalId)
+    if (decision === 'allow_session') st.grants.task.add(p.grantKey)
+    if (decision === 'defer') st.grants.deferred.set(approvalId, p.grantKey)
+    const refused = decision === 'deny' || decision === 'defer'
     const why = reason || 'The user denied permission.'
-    if (p.kind === 'hook') p.resolve(decision === 'deny' ? deny(why) : allow())
+    if (decision === 'deny' && st.turn) st.turn.denied = why
+    if (p.kind === 'hook') p.resolve(refused ? deny(why) : allow())
     else {
-      this.grant(st, p.request, decision === 'deny' ? 'deny' : 'allow')
-      if (decision === 'deny' && st.turn) st.turn.denied = { reason: why }
-      if (decision === 'deny' && reason) this.log(`crush: denied ${approvalId}; Crush has no place for the reason: ${reason}`)
+      const itemId = String(p.request.tool_call_id ?? '')
+      const ids = st.permissionIds.get(itemId)
+      if (ids?.delete(approvalId) && !ids.size) st.permissionIds.delete(itemId)
+      this.grant(st, p.request, refused ? 'deny' : 'allow')
+      if (refused && reason) this.log(`crush: denied ${approvalId}. Crush has no place for the reason: ${reason}`)
     }
-    session.push({ type: 'approval_resolved', approvalId, decision })
+    session.push({ type: 'approval_resolved', approvalId, decision: refused ? 'deny' : decision })
     return true
+  }
+
+  settleDeferred(session: Session, approvalId: string, decision: Decision): boolean {
+    return this.approvalGrants.get(session)?.settle(approvalId, decision) ?? false
   }
 
 
@@ -995,27 +1077,27 @@ export class CrushProvider implements Provider {
       secret: false,
     }))
     const questionId = randomUUID()
-    this.pending.set(questionId, { kind: 'question', session: st.session, request: q })
+    st.pending.set(questionId, { kind: 'question', request: q })
     st.session.push({ type: 'question_asked', questionId, questions })
   }
 
   private onQuestionSettled(st: State, n: Json) {
-    for (const [id, p] of this.pending) {
-      if (p.kind !== 'question' || p.session !== st.session || p.request.id !== n.batch_id) continue
-      this.pending.delete(id)
+    for (const [id, p] of st.pending) {
+      if (p.kind !== 'question' || p.request.id !== n.batch_id) continue
+      st.pending.delete(id)
       st.session.push({ type: 'question_answered', questionId: id, how: 'answered' })
     }
   }
 
   pendingQuestions(session: Session): string[] {
-    return [...this.pending].filter(([, p]) => p.kind === 'question' && p.session === session).map(([id]) => id)
+    return [...(this.stateOf(session)?.pending ?? [])].filter(([, p]) => p.kind === 'question').map(([id]) => id)
   }
 
   async answerQuestion(session: Session, questionId: string, answers: Record<string, string[]> | null, defer: boolean): Promise<boolean> {
-    const p = this.pending.get(questionId)
     const st = this.stateOf(session)
-    if (!p || p.kind !== 'question' || p.session !== session || !st) return false
-    this.pending.delete(questionId)
+    const p = st?.pending.get(questionId)
+    if (!st || !p || p.kind !== 'question') return false
+    st.pending.delete(questionId)
     if (defer || !answers) {
       await this.ws(st.backend, 'POST', '/questions/cancel').catch(() => {})
     } else {

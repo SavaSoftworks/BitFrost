@@ -5,6 +5,7 @@
 // Public License, version 3 only. It comes with no warranty. See LICENSE.
 
 #include "app.hpp"
+#include "ui/slider.hpp"
 #include <algorithm>
 
 namespace bf {
@@ -53,7 +54,11 @@ namespace bf {
             }
             return true;
         }
-        if (saving || helper_missing) {
+        bool slider_hit = slider_target && !wheel &&
+                          ((target->kind == HitKind::PopupRow && focus.back() == Focus::Slider) ||
+                           (target->kind == HitKind::Setting && target->index == item_selection &&
+                            slider_target->key == item()["key"]));
+        if ((saving && !slider_hit) || helper_missing) {
             return false;
         }
         if (configuration.open) {
@@ -199,6 +204,19 @@ namespace bf {
             bool selected = item_selection == target->index;
             list();
             item_selection = position(int(visible_items().size()));
+            const Json &setting = item();
+            if (const auto *options = slider_options(setting)) {
+                int count = int(options->size()), width = target->rect.width;
+                int label_width = widest_option_label(*options);
+                int caption_width = slider_caption_width(width, setting["label"].str(), count, label_width);
+                int current_option = slider_selection(setting);
+                SliderTrack track = slider_track(width - caption_width - 3, count, current_option, label_width);
+                int option = track.option_at(event.position.x - target->rect.x - caption_width - 2);
+                if (option >= 0 && option != current_option) {
+                    set_slider_option(option);
+                    break;
+                }
+            }
             if (selected || double_click) {
                 activate();
             }
@@ -226,7 +244,15 @@ namespace bf {
             activate();
             break;
         case HitKind::PopupRow: {
-            Json setting = item();
+            if (focus.back() == Focus::Slider) {
+                set_slider_option(target->index);
+                click_activated = true;
+                break;
+            }
+            if (focus.back() != Focus::Popup) {
+                return false;
+            }
+            const Json &setting = item();
             int count = setting["type"].str() == "list" ? int(list_edit.array().size()) + 1
                                                         : int(setting["options"].array().size());
             popup_selection = position(count);

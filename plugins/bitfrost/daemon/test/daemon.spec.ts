@@ -28,6 +28,7 @@ const profile = path.join(root, 'profile')
 const work = path.join(root, 'work')
 const sentLog = path.join(root, 'codex-sent.jsonl')
 const socket = path.join(runDir, 'bitfrostd.sock')
+const autoModeDefaults = { method: 'review', model: 'claude-sonnet-5-5', effort: 'low' }
 let daemon: ChildProcess | null = null
 let leaseId = ''
 
@@ -132,7 +133,11 @@ before(async () => {
   daemon = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', DAEMON, 'serve'], { env: daemonEnv(), stdio: ['ignore', 'ignore', 'pipe'] })
   let stderr = ''
   daemon.stderr!.on('data', (d) => (stderr += d))
-  await until(`the helper to answer (stderr: ${stderr})`, async () => (await call('GET', '/health')).status === 200)
+  try {
+    await until('the helper to answer', async () => (await call('GET', '/health')).status === 200)
+  } catch (error) {
+    throw new Error(`${(error as Error).message}\n${stderr}${daemonLog()}`, { cause: error })
+  }
 })
 
 after(async () => {
@@ -151,6 +156,7 @@ test('health answers, with no config error', async () => {
   assert.strictEqual(r.body.ok, true)
   assert.strictEqual(r.body.configError, null)
   assert.strictEqual(r.body.busy, false)
+  assert.deepStrictEqual(r.body.autoMode, autoModeDefaults)
 })
 
 test('a lease is given only to an allowed profile', async () => {
@@ -210,6 +216,89 @@ test('a session runs one turn with an approval, then DELETE lets it go', async (
   assert.strictEqual((await call('DELETE', `/sessions/${id}`)).status, 404)
   assert.deepStrictEqual((await call('GET', '/sessions')).body.sessions, [])
   assert.match(daemonLog(), new RegExp(`session ${id}: let go \\(deleted\\)`))
+})
+
+test('a session passes YOLO to the provider', async () => {
+  const r = await call('POST', '/sessions', { leaseId, agent: 'gpt-test', cwd: work, prompt: 'list the directory', canAskUser: true, yolo: true })
+  assert.strictEqual(r.status, 200, JSON.stringify(r.body))
+  try {
+    const sent = fs.readFileSync(sentLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    const start = sent.findLast((m) => m.method === 'thread/start')
+    assert.equal(start?.params.approvalPolicy, 'never')
+  } finally {
+    await call('DELETE', `/sessions/${r.body.id}`)
+  }
+})
+
+test('auto records the parent mode and enables the native reviewer for review and legacy requests', async () => {
+  for (const body of [undefined, {}, { method: 'review' }, { method: 'yolo' }, { method: 'orchestrator' }]) {
+    const { id } = await startSession(leaseId, { parentMode: 'default' })
+    const session = `/sessions/${id}`
+    try {
+      const switched = await call('POST', `${session}/auto`, body)
+      assert.deepEqual(switched, { status: 200, body: { ok: true } })
+      assert.equal((await call('GET', session)).body.parentMode, 'auto')
+      assert.equal((await call('POST', `${session}/interrupt`)).status, 200)
+      assert.equal((await call('POST', `${session}/input`, { text: 'Start another turn.' })).body.delivery, 'started')
+      const sent = fs.readFileSync(sentLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+      const start = sent.findLast((m) => m.method === 'turn/start' && m.params.threadId === id)
+      assert.ok(start)
+      const method = body?.method ?? 'review'
+      assert.equal(start.params.approvalsReviewer, method === 'review' ? 'auto_review' : undefined, method)
+    } finally {
+      await call('POST', `${session}/interrupt`)
+      await call('DELETE', session)
+    }
+  }
+})
+
+test('auto rejects invalid methods and preserves the parent mode', async () => {
+  const { id } = await startSession(leaseId, { parentMode: 'default' })
+  const session = `/sessions/${id}`
+  try {
+    for (const body of [{ method: 'bogus' }, { method: 42 }, { method: null }]) {
+      assert.deepEqual(await call('POST', `${session}/auto`, body), {
+        status: 400,
+        body: { error: 'method must be one of review, yolo, orchestrator' },
+      })
+      assert.equal((await call('GET', session)).body.parentMode, 'default')
+    }
+  } finally {
+    await call('POST', `${session}/interrupt`)
+    await call('DELETE', session)
+  }
+})
+
+test('deferring an approval stops the turn, preserves queued input and allows a deferred decision', async () => {
+  const { id, approval } = await startSession(leaseId)
+  const session = `/sessions/${id}`
+  const approvals = `${session}/approvals`
+  const pending = `${approvals}/${approval.approvalId}`
+  const deferred = `${session}/deferred/${approval.approvalId}`
+  try {
+    const queued = await call('POST', `${session}/input`, { text: 'Next turn.', mode: 'queue' })
+    assert.equal(queued.body.delivery, 'queued')
+    assert.deepEqual(await call('POST', `${approvals}/missing`, { decision: 'defer' }), { status: 404, body: { error: 'no such pending request' } })
+    const postponed = await call('POST', pending, { decision: 'defer', reason: 'The orchestrator will decide.' })
+    assert.deepEqual(postponed, { status: 200, body: { ok: true } })
+    assert.equal((await call('POST', pending, { decision: 'defer' })).status, 404)
+    const next = await until('the queued turn approval', async () => {
+      const active = (await call('GET', approvals)).body.approvals
+      return active.find((a: any) => a.approvalId !== approval.approvalId)
+    })
+    const events = (await call('GET', `${session}/events`)).body.events
+    assert.equal(events.find((e: any) => e.type === 'approval_resolved' && e.approvalId === approval.approvalId)?.decision, 'deny')
+    assert.deepEqual(events.filter((e: any) => e.type === 'interrupt_requested').map((e: any) => e.source), ['host'])
+    assert.ok(events.some((e: any) => e.type === 'input_consumed' && e.inputId === queued.body.inputId))
+    assert.deepEqual(await call('POST', deferred, { decision: 'defer' }), { status: 400, body: { error: 'decision must be allow, allow_session or deny' } })
+    assert.deepEqual(await call('POST', deferred, { decision: 'allow' }), { status: 200, body: { ok: true } })
+    assert.deepEqual(await call('POST', deferred, { decision: 'deny' }), { status: 404, body: { error: 'no such deferred request' } })
+    assert.deepEqual(await call('POST', `${approvals}/${next.approvalId}`, { decision: 'allow' }), { status: 200, body: { ok: true } })
+    await until('the deferred approval log', async () => daemonLog().includes(`deferred approval ${approval.approvalId} -> allow`))
+  } finally {
+    await call('POST', `${session}/interrupt`)
+    await call('DELETE', session)
+  }
 })
 
 test('releasing a lease stops its running session and lets it go', async () => {
@@ -332,19 +421,24 @@ test('an invalid config.json refuses leases with 503 and shows in /health', asyn
 })
 
 
-test('/health reports the handback setting, and none while the config is invalid', async () => {
-  writeConfig({ ...goodConfig(), handback: { enabled: true, model: 'sonnet', effort: 'low' } })
+test('/health reports handback and Auto mode and uses defaults while the config is invalid', async () => {
+  writeConfig({ ...goodConfig(), handback: { enabled: true, model: 'sonnet', effort: 'low' }, autoMode: { method: 'yolo', model: 'fable', effort: 'xhigh' } })
   const on = (await call('GET', '/health')).body
   assert.deepStrictEqual(on.handback, { model: 'claude-sonnet-5-5', effort: 'low' })
-  assert.deepStrictEqual(on.newSettings, pendingFeatures({ handback: {} }).map((f) => f.id))
+  assert.deepStrictEqual(on.autoMode, { method: 'yolo', model: 'claude-fable-5-2', effort: 'xhigh' })
+  assert.deepStrictEqual(on.newSettings, pendingFeatures({ handback: {}, autoMode: {} }).map((f) => f.id))
   // Leases keep the last good config, but an opt-in setting reads as off.
   writeConfig('{"handback": ')
   const broken = (await call('GET', '/health')).body
   assert.ok(broken.configError)
   assert.strictEqual(broken.handback, null)
+  assert.deepStrictEqual(broken.autoMode, autoModeDefaults)
+  writeConfig({ ...goodConfig(), autoMode: { method: 'orchestrator' } })
+  assert.deepStrictEqual((await call('GET', '/health')).body.autoMode, { ...autoModeDefaults, method: 'orchestrator' })
   writeConfig(goodConfig())
   const unset = (await call('GET', '/health')).body
   assert.strictEqual(unset.handback, null)
+  assert.deepStrictEqual(unset.autoMode, autoModeDefaults)
   assert.deepStrictEqual(unset.newSettings, pendingFeatures({}).map((f) => f.id))
 })
 test('bad request bodies get 400, and oversized ones 413', async () => {

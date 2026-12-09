@@ -16,7 +16,7 @@ import type { Readable, Writable } from 'node:stream'
 import { CONFIG, VERSION, loadConfig } from './config.ts'
 import { call, start } from './client.ts'
 import { EditError, edit, getPath, readRaw, revision, setModel, setPath, setProvider, type Raw } from './configedit.ts'
-import { FEATURES, availableFeatures, optionsFor, pendingFeatures, shows, type Question } from './features.ts'
+import { FEATURES, availableFeatures, optionsFor, pendingFeatures, shows, type Option, type When } from './features.ts'
 import { settingsPlan } from './settings-plan.ts'
 import { PROVIDERS } from './providers/index.ts'
 import { FETCH_MS, latestVersion, newer } from './update.ts'
@@ -80,9 +80,10 @@ type Item = {
   type: 'bool' | 'choice' | 'number' | 'text' | 'list'
   value: unknown
   default: unknown
-  options?: { value: string; label: string }[]
+  options?: Option[]
+  slider?: boolean
   min?: number
-  visibleWhen?: { key: string; equals: unknown }
+  visibleWhen?: Extract<When, { key: string }>
 }
 
 // The Settings page, built from config.json as it is now. found holds where each
@@ -100,10 +101,16 @@ export async function settingsOf(raw: Raw, found: Record<string, string | null> 
     const items: Item[] = []
     for (const q of [...f.questions, ...(f.more ?? [])]) {
       const def = q.type === 'confirm' ? q.default : q.default ?? f.defaults?.[q.key]
-      const item: Item = { key: `${f.key}.${q.key}`, group: f.title, label: q.label ?? q.prompt, help: q.help, type: q.type === 'confirm' ? 'bool' : 'choice', value: answers[q.key] ?? def, default: def }
+      const key = `${f.key}.${q.key}`
+      const saved = answers[q.key]
+      const value = saved === null && key === 'autoMode.effort' ? null : saved ?? def
+      const item: Item = { key, group: f.title, label: q.label ?? q.prompt, help: q.help, type: q.type === 'confirm' ? 'bool' : 'choice', value, default: def }
       if (q.states) item.states = q.states
-      if (q.type === 'choice') item.options = await optionsFor(q, { config: raw, answers })
-      if (q.when && typeof q.when !== 'function') item.visibleWhen = { key: `${f.key}.${q.when.key}`, equals: q.when.equals }
+      if (q.type === 'choice') {
+        item.options = await optionsFor(q, { config: raw, answers })
+        if (q.slider) item.slider = true
+      }
+      if (q.when && typeof q.when !== 'function') item.visibleWhen = { ...q.when, key: `${f.key}.${q.when.key}` }
       items.push(item)
     }
     sections.push({ id: f.id, title: f.title, items })
@@ -158,7 +165,7 @@ function completeFeature(raw: Raw, key: string) {
   const f = FEATURES.find((x) => key.startsWith(`${x.key}.`))
   if (!f || !raw[f.key] || typeof raw[f.key] !== 'object') return
   const answers = raw[f.key] as Raw
-  for (const q of [...f.questions, ...(f.more ?? [])] as Question[]) {
+  for (const q of [...f.questions, ...(f.more ?? [])]) {
     if (q.key in answers || !shows(q.when, answers)) continue
     const def = q.default ?? f.defaults?.[q.key]
     if (def !== undefined) answers[q.key] = def

@@ -50,6 +50,7 @@ add_executable(bitfrost-tui
     src/ui/editor.cpp
     src/ui/sidebar.cpp
     src/ui/format.cpp
+    src/ui/slider.cpp
     src/ui/usage_chart.cpp
     src/fx/border.cpp
     src/fx/mosaic.cpp
