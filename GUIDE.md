@@ -146,6 +146,10 @@ For a specific version, run that release's installer. It installs its own versio
 curl -fsSL https://github.com/SavaSoftworks/BitFrost/releases/download/v0.8.1/install.sh | sh
 ```
 
+### How do I update BitFrost from Claude Code?
+
+Claude tells you when a new BitFrost version is available. Ask it to update BitFrost and it runs bitfrost update, then asks about any new settings in Claude Code and saves your choices when you confirm. Start a new Claude Code session afterward to load the new plugin. To turn off update checks, set "updateCheck": false in config.json.
+
 ### Uninstalling
 
 Run `bitfrost uninstall`. It lists what it will remove and asks whether to remove BitFrost, your configuration, and your subagent history and usage stats. Keeping history preserves it for a reinstall.

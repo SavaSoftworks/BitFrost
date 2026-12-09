@@ -35,6 +35,7 @@ test('missing enabled apps use asynchronous, cached login-shell discovery', asyn
   const env = { ...process.env, HOME: root, CODEX_HOME: path.join(root, 'codex'), PATH: bin, SHELL: shell,
     XDG_CONFIG_HOME: path.join(root, 'config'), XDG_DATA_HOME: path.join(root, 'data'), XDG_CACHE_HOME: path.join(root, 'cache'),
     BITFROST_RUNTIME_DIR: path.join(root, 'run'), BITFROST_DATA_DIR: path.join(root, 'persistent'),
+    BITFROST_NO_UPDATE_CHECK: '1',
     BITFROST_TEST_LOG: path.join(root, 'sent'), BITFROST_FAKE_CODEX_SCRIPT: fixture,
   }
   for (const key of ['BITFROST_CODEX_BIN', 'BITFROST_ZCODE_DIR', 'BITFROST_RECORD_DIR']) delete env[key]

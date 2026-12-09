@@ -5,15 +5,44 @@
 // Public License, version 3 only. It comes with no warranty. See LICENSE.
 
 // bitfrost setup for features: asks their questions and saves the answers in config.json.
-import { CONFIG } from './config.ts'
-import { readRaw, save, writeRaw } from './configedit.ts'
+import fs from 'node:fs'
+import { parseArgs } from 'node:util'
+import { CONFIG, validateConfig } from './config.ts'
+import { EditError, readRaw, revision, save, writeRaw } from './configedit.ts'
 import { VERSION } from './version.ts'
 import { askFeature, optionsFor, pendingFeatures, type Answers, type Feature } from './features.ts'
 import { asker, Cancelled, openTerminal, type Terminal } from './prompt.ts'
 import { done, fail, note, step, warn } from './ui.ts'
+import { configureSettings, settingsPlan } from './settings-plan.ts'
 
 // Exit code when there are questions but no terminal to ask them on. The installer lists them as a next step.
 export const NEED_TERMINAL = 3
+
+export async function setupJson(mode: '--plan' | '--apply', args: string[], file = CONFIG): Promise<number> {
+  try {
+    const { values } = parseArgs({ args, options: { answers: { type: 'string' }, revision: { type: 'string' } } })
+    if (mode === '--plan' && values.revision !== undefined) throw new Error('--revision requires --apply')
+    if (mode === '--apply' && (values.revision === undefined || values.answers === undefined)) throw new Error('--apply needs --revision and --answers')
+    const draft = values.answers === undefined ? {} : JSON.parse(values.answers === '-' ? fs.readFileSync(0, 'utf8') : values.answers)
+    if (mode === '--apply') {
+      const { saved, newSettings } = await configureSettings(file, values.revision!, draft)
+      console.log(JSON.stringify({ ok: true, saved, newSettings }))
+    } else {
+      const rev = revision(file)
+      const raw = readRaw(file)
+      if (typeof raw === 'string') throw new EditError('config_invalid', `${file} is invalid: ${raw}`)
+      const { errors } = validateConfig(raw)
+      if (errors.length) throw new EditError('config_invalid', `${file} is invalid: ${errors.join('; ')}`)
+      const { steps } = await settingsPlan(raw, draft, false, true)
+      console.log(JSON.stringify({ revision: rev, steps }))
+    }
+    return 0
+  } catch (e) {
+    const code = e instanceof EditError ? e.code : 'bad_request'
+    console.log(JSON.stringify({ error: (e as Error).message, code, ...(code === 'conflict' ? { conflict: true } : {}) }))
+    return 1
+  }
+}
 
 async function describe(f: Feature, answers: Answers, config: Record<string, any>): Promise<string> {
   const parts: string[] = []

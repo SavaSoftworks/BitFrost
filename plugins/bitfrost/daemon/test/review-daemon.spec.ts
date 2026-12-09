@@ -34,7 +34,7 @@ function setup(t: any) {
   for (const dir of [profile, configDir, dataDir]) fs.mkdirSync(dir, { recursive: true })
   fs.chmodSync(dataDir, 0o755)
   fs.writeFileSync(path.join(configDir, 'config.json'), JSON.stringify({ allowedProfiles: [profile], retention: { eventsDays: 1, messagesDays: 1 }, providers: { codex: { bin: path.join(HERE, 'fake-codex.mjs') }, zcode: { enabled: false } } }))
-  const env = { ...process.env, BITFROST_RUNTIME_DIR: runDir, BITFROST_DATA_DIR: dataDir, XDG_CONFIG_HOME: path.join(root, 'config'), XDG_CACHE_HOME: path.join(root, 'cache'), BITFROST_TEST_LOG: logFile }
+  const env = { ...process.env, BITFROST_RUNTIME_DIR: runDir, BITFROST_DATA_DIR: dataDir, BITFROST_NO_UPDATE_CHECK: '1', XDG_CONFIG_HOME: path.join(root, 'config'), XDG_CACHE_HOME: path.join(root, 'cache'), BITFROST_TEST_LOG: logFile }
   delete env.BITFROST_INSIDE
   const children: ChildProcess[] = []
   const launch = (extra: string[] = [], over: NodeJS.ProcessEnv = {}) => {

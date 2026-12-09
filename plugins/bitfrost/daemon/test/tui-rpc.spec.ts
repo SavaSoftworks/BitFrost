@@ -14,6 +14,7 @@ import { edit, revision, setModel } from '../configedit.ts'
 import { whyNot } from '../registry.ts'
 import { serveRpc } from '../tui-rpc.ts'
 import { availableFeatures } from '../features.ts'
+import { VERSION } from '../version.ts'
 import { useTestSettings } from './fixtures/settings.ts'
 
 const model = (harness: string, provider: string, id: string) => ({ harness, provider, model: id, displayName: id, description: '', efforts: [], defaultEffort: null, isDefault: false })
@@ -99,7 +100,7 @@ test('edit refuses a stale revision and an invalid result, and writes nothing th
 })
 
 // Runs the broker over in-memory streams with a fake helper.
-function broker(t: any, replies: Record<string, (path: string) => any> = {}) {
+function broker(t: any, replies: Record<string, (path: string) => any> = {}, latest?: () => Promise<string>) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bitfrost-rpc-'))
   const file = path.join(dir, 'config.json')
   const input = new PassThrough()
@@ -113,7 +114,7 @@ function broker(t: any, replies: Record<string, (path: string) => any> = {}) {
       return hit ? { status: 200, body: hit[1](p) } : { status: 200, body: { ok: true } }
     },
   }
-  const done = serveRpc({ input, output, file, daemon })
+  const done = serveRpc({ input, output, file, daemon, latest })
   const waiting = new Map<number, (m: any) => void>()
   const notes: any[] = []
   let buf = ''
@@ -533,6 +534,14 @@ test('broker: the version check and a simulated update', async (t) => {
   assert.equal(steps.length, 16)
   assert.deepEqual(steps.slice(0, 2).map((s) => [s.params.label, s.params.state]), [['Release', 'running'], ['Release', 'done']])
   assert.deepEqual(lines.find((l) => l.method === 'update.finished').params, { ok: true, version: '0.9.2', simulated: true })
+})
+
+test('broker: manual update checks still report release errors when background checks are off', async (t) => {
+  const { rpc, file } = broker(t, {}, async () => { throw new Error('release server offline') })
+  fs.writeFileSync(file, '{"updateCheck":false}')
+  assert.deepEqual((await rpc('update.check')).result, {
+    current: process.env.BITFROST_PRETEND_VERSION || VERSION, latest: null, available: false, error: 'release server offline',
+  })
 })
 
 // Runs a fake install.sh next to a fake tarball, the way BITFROST_UPDATE_FROM does.

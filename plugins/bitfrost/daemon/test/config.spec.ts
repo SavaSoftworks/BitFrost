@@ -33,6 +33,7 @@ test('a well-formed config has no errors or warnings', () => {
   }
   assert.deepStrictEqual(validateConfig(cfg, KNOWN), { errors: [], warnings: [] })
   assert.deepStrictEqual(validateConfig({}, KNOWN), { errors: [], warnings: [] })
+  assert.deepStrictEqual(validateConfig({ updateCheck: false }, KNOWN), { errors: [], warnings: [] })
 })
 
 test('each wrong shape is an error', () => {
@@ -49,6 +50,8 @@ test('each wrong shape is an error', () => {
     [{ providers: { zcode: { dir: ['/opt'] } } }, /providers\.zcode\.dir must be a string/],
     [{ codexBin: false }, /codexBin must be a string/],
     [{ settingsUpToDate: 'yes' }, /settingsUpToDate must be a boolean/],
+    [{ updateCheck: 'false' }, /updateCheck must be a boolean/],
+    [{ updateCheck: null }, /updateCheck must be a boolean/],
   ]
   for (const [cfg, expected] of cases) {
     const { errors } = validateConfig(cfg, KNOWN)
@@ -71,6 +74,7 @@ test('loadConfig: a missing file is the defaults, a broken one an error naming t
 
   const missing = loadConfig(file)
   assert.strictEqual(missing.error, null)
+  assert.strictEqual(missing.updateCheck, true)
   assert.deepStrictEqual(missing.providers, {})
   assert.strictEqual(missing.allowedProfiles.length, 1)
 
@@ -82,15 +86,16 @@ test('loadConfig: a missing file is the defaults, a broken one an error naming t
   fs.writeFileSync(file, JSON.stringify({ providers: { codex: { enabled: 'no' } } }))
   assert.match(loadConfig(file).error ?? '', /providers\.codex\.enabled must be true or false/)
 
-  fs.writeFileSync(file, JSON.stringify({ allowedProfiles: [dir], providers: { codex: { bin: '/x' } }, codexBin: '/old' }))
+  fs.writeFileSync(file, JSON.stringify({ allowedProfiles: [dir], providers: { codex: { bin: '/x' } }, codexBin: '/old', updateCheck: false }))
   const good = loadConfig(file)
   assert.strictEqual(good.error, null)
+  assert.strictEqual(good.updateCheck, false)
   assert.deepStrictEqual(good.allowedProfiles, [fs.realpathSync(dir)])
   assert.deepStrictEqual(good.providers.codex, { bin: '/x' }) // the newer key wins
 })
 
 test('configKey follows the providers part of the config only', () => {
-  const base = { allowedProfiles: [], providers: { codex: { enabled: true } }, autoMode: autoModeDefaults, error: null, warnings: [] }
+  const base = { allowedProfiles: [], providers: { codex: { enabled: true } }, autoMode: autoModeDefaults, updateCheck: true, error: null, warnings: [] }
   assert.strictEqual(configKey(base), configKey({ ...base, allowedProfiles: ['/elsewhere'] }))
   assert.notStrictEqual(configKey(base), configKey({ ...base, providers: { codex: { enabled: true, models: ['gpt-*'] } } }))
 })

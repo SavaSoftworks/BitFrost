@@ -9,12 +9,14 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { VERSION } from './config.ts'
-import { newer } from './version.ts'
+import { VERSION, newer } from './version.ts'
 export { newer } from './version.ts'
 import { done, fail, step, task } from './ui.ts'
 
 const REPO = process.env.BITFROST_REPO || 'SavaSoftworks/BitFrost'
+export const RELEASES = `https://github.com/${REPO}`
+export const localTarball = () => process.env.BITFROST_UPDATE_FROM || null
+export const localVersion = (file: string) => path.basename(file).match(/^bitfrost-(\d+(?:\.\d+)*)\.tar\.gz$/)?.[1] ?? null
 // A stalled network must not hang an update; GitHub answers well within this.
 export const FETCH_MS = 20_000
 
@@ -26,7 +28,25 @@ export async function latestVersion(base: string): Promise<string> {
   return v
 }
 
-export async function update(base = `https://github.com/${REPO}`, current = VERSION): Promise<number> {
+const currentVersion = () => process.env.BITFROST_PRETEND_VERSION || VERSION
+
+export function releaseStatus(latest: string | null, error: string | null = null, current = currentVersion()) {
+  return { current, latest, available: latest !== null && newer(latest, current), error }
+}
+
+export async function checkRelease(latest = () => latestVersion(process.env.BITFROST_RELEASES_URL || RELEASES)) {
+  const current = currentVersion()
+  try {
+    const local = localTarball()
+    const fromFile = local ? localVersion(local) : null
+    if (local && !fromFile) throw new Error(`BITFROST_UPDATE_FROM must name a bitfrost-<version>.tar.gz: ${local}`)
+    return releaseStatus(fromFile ?? await latest(), null, current)
+  } catch (e) {
+    return releaseStatus(null, (e as Error).message, current)
+  }
+}
+
+export async function update(base = RELEASES, current = VERSION): Promise<number> {
   step('Checking for updates')
   let latest: string
   try {

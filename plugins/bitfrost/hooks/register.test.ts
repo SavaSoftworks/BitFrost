@@ -7,11 +7,17 @@
 // Tests for hooks/register.js against a faked bitfrostd. The plugin's module
 // state persists, so tests run in order and share the socket the first finds.
 import { test, expect, mock } from 'claude-code/testing'
-import { followEngineMode, newState } from './register.js'
+import { followEngineMode, newState, register } from './register.js'
 
 const SOCK = '/tmp/bitfrost-test-1000/bitfrost/bitfrostd.sock'
 const NAME_TABLE = 'bitfrost models: sol6 = bitfrost:gpt-6-sol (Codex)'
-const NEW_SETTINGS_NOTICE = 'BitFrost has new settings, off until you choose them. To choose them, run bitfrost setup in a terminal.'
+const VERSION_INFO = 'BitFrost 0.7.1 (helper 0.7.1).'
+const RELEASE_AVAILABLE = { current: '0.7.1', latest: '1.1.0', available: true, checkedAt: 100, error: null }
+const RELEASE_NOTICE = 'New BitFrost version available: 1.1.0. Tell the user once in this conversation and offer to install it with the bitfrost:update skill. Install it only if the user asks.'
+const RELEASE_NOTE = `BitFrost update: ${VERSION_INFO}\n${RELEASE_NOTICE}`
+const MODELS_NOTE = `BitFrost subagents changed. Current names:\n${NAME_TABLE}`
+const INSTALLED_COMMAND = '/home/user/.local/share/bitfrost/current/plugins/bitfrost/bin/bitfrostd'
+const NEW_SETTINGS_NOTICE = 'BitFrost has new settings, off until you choose them. Run bitfrost setup in a terminal, or ask Claude to set up BitFrost settings.'
 const SOL = {
   name: 'gpt-6-sol',
   description: 'GPT-6 Sol for long tasks',
@@ -25,9 +31,11 @@ const SOL = {
 }
 const KEY = expect.stringMatching(/^ci_/)
 const MAIN_ROWS = [{ role: 'user', text: 'please fix the failing test', toolUses: [] }]
+const COMPACT_ROWS = [{ role: 'assistant', text: 'Earlier work on the parser.', toolUses: [] }]
 
 type AutoMethod = 'review' | 'yolo' | 'orchestrator'
 type AutoMode = { method: AutoMethod; model: string; effort: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | null }
+type UpdateStatus = { current: string; latest: string | null; available: boolean; checkedAt: number | null; error: string | null }
 type Scripted = { events: any[]; items: Record<string, any>; approvals: any[]; deferred?: Set<string>; state?: string; lastSeq?: number; summary?: any; messages?: any; item?: any }
 
 // A fake bitfrostd: each POST /sessions takes the next scripted session the test queued.
@@ -38,8 +46,13 @@ const world = (on: any, opts: { store?: Record<string, unknown>; hostTools?: str
       handback: null as { model: string; effort?: string | null } | null,
       autoMode: undefined as AutoMode | undefined,
       newSettings: [] as string[],
+      update: null as UpdateStatus | null,
+      command: null as string | null,
     },
     healthFailure: null as 'http' | 'transport' | null,
+    ensureHealthFailure: null as 'http' | 'transport' | null,
+    ensureDelayMs: 0,
+    ensureExitCode: 0,
     leaseReply: null as { status: number; body: any } | null, // null: a healthy lease
     renewalReply: null as { status: number; body: any } | null,
     agentsReply: { agents: [SOL], nameTable: NAME_TABLE, at: 1 } as { agents: any[]; nameTable: string; at: number; hint?: string },
@@ -64,6 +77,7 @@ const world = (on: any, opts: { store?: Record<string, unknown>; hostTools?: str
     holdEvents: false, // an empty event wait answers only when the clock moves
     sendMessageDelays: [] as number[], // the engine's SendMessage, slow after its send
     modelStep: null as ((e: any) => AsyncGenerator<any, any, any>) | null,
+    toolPrefix: 'mcp__bitfrost',
   }
   const sessions = new Map<string, Scripted>()
   const w = {
@@ -75,6 +89,12 @@ const world = (on: any, opts: { store?: Record<string, unknown>; hostTools?: str
     asks: [] as any[], // questions that reached the ask dialog
     registered: [] as any[],
     invalidated: [] as string[],
+    contextBlocks: [{ name: 'base', text: 'base context' }],
+    startupRows: [] as typeof MAIN_ROWS,
+    dropPrompt: false,
+    stripPromptNote: false,
+    beforePromptReturn: null as ((e: any) => Promise<void>) | null,
+    beforeCompactReturn: null as (() => Promise<void>) | null,
     clock: null as any,
     bottomSteps: [] as any[],
     bottomSpawns: [] as any[],
@@ -128,10 +148,16 @@ const world = (on: any, opts: { store?: Record<string, unknown>; hostTools?: str
   })
 
   on('fs.read', ($: any, e: any) => ({ value: JSON.stringify({ version: '0.7.1' }) }))
-  on('process.run', ($: any, e: any) => {
+  on('process.run', async ($: any, e: any) => {
     w.runs.push(e.argv)
+    let exitCode = 0
+    if (e.argv[1] === 'ensure') {
+      if (fake.ensureDelayMs) await w.clock.sleep(fake.ensureDelayMs)
+      exitCode = fake.ensureExitCode
+      if (!exitCode) fake.healthFailure = fake.ensureHealthFailure
+    }
     const stdout = e.argv[1] === 'socket' ? `${SOCK}\n` : ''
-    return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    return { value: { exitCode, stdout, stderr: exitCode ? 'helper did not start' : '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
 
   on('http.fetch', async ($: any, e: any) => {
@@ -149,12 +175,14 @@ const world = (on: any, opts: { store?: Record<string, unknown>; hostTools?: str
         reply = { error: 'health unavailable' }
       } else reply = fake.health
     }
+    else if (path === '/shutdown') fake.healthFailure = 'transport'
     else if (path === '/leases') {
       if (fake.leaseReply) ({ status, body: reply } = fake.leaseReply)
       else w.leaseId = reply.leaseId = `lease-${++leaseN}`
     } else if (path.startsWith('/leases/') && method === 'POST') {
       if (fake.renewalReply) ({ status, body: reply } = fake.renewalReply)
-      else reply = { ok: true, agentsAt: fake.agentsReply.at }
+      else reply = { ok: true, agentsAt: fake.agentsReply.at, update: fake.health.update,
+        version: fake.health.version, newSettings: fake.health.newSettings }
     }
     else if (path === '/agents') reply = fake.agentsReply
     else if (path === '/sessions') {
@@ -243,6 +271,7 @@ const world = (on: any, opts: { store?: Record<string, unknown>; hostTools?: str
   on('session.cwd', () => ({ value: '/proj' }))
   on('session.messages', ($: any, e: any) => {
     if (w.denyRows.has(e.agentId)) return { value: { deny: 'transcripts are off' } }
+    if (!e.agentId && e.last === 1) return { value: w.startupRows }
     return { value: e.as === 'api' ? (w.api[e.agentId ?? ''] ?? []) : (w.rows[e.agentId ?? ''] ?? []) }
   })
   on('agent.register', ($: any, e: any) => {
@@ -271,7 +300,7 @@ const world = (on: any, opts: { store?: Record<string, unknown>; hostTools?: str
   }
   on('tool.register', ($: any, e: any) => {
     w.tools.push(e)
-    return { value: { tool: `mcp__bitfrost__${e.name}` } }
+    return { value: { tool: `${fake.toolPrefix}__${e.name}` } }
   })
   on('agent.list', () => ({ value: w.agentList }))
   on('session.send', async ($: any, e: any) => {
@@ -288,7 +317,16 @@ const world = (on: any, opts: { store?: Record<string, unknown>; hostTools?: str
   // The engine's own events: answer beneath the plugin, and record what falls through.
   on('session.start', ($: any, e: any) => ({ cwd: e.cwd }))
   on('session.end', ($: any, e: any) => ({ sessionId: e.sessionId }))
-  on('prompt.context', () => ({ blocks: [{ name: 'base', text: 'base context' }] }))
+  on('session.compact', async ($: any, e: any) => {
+    await w.beforeCompactReturn?.()
+    return { messages: e.messages }
+  })
+  on('prompt.context', () => ({ blocks: w.contextBlocks }))
+  on('prompt.submit', async ($: any, e: any) => {
+    await w.beforePromptReturn?.(e)
+    if (w.dropPrompt) return { drop: 'Prompt dropped' }
+    return { text: e.text, context: w.stripPromptNote ? e.context?.slice(0, -1) : e.context }
+  })
   on('agent.offer', () => ({ isOffered: true }))
   on('tool.offer', () => ({ isOffered: true }))
   on('agent.spawn', async ($: any, e: any) => {
@@ -329,6 +367,50 @@ const world = (on: any, opts: { store?: Record<string, unknown>; hostTools?: str
 const known = (w: any, id: string, sess: Partial<Scripted>) => w.sessions.set(id, { events: [], items: {}, approvals: [], ...sess })
 
 const start = ($: any) => $.session.start({ cwd: '/proj', surface: null, isInteractive: true })
+const promptContext = ($: any) => $.prompt.context({ blocks: [{ name: 'base', text: 'base context' }] })
+const contextInfo = async ($: any) => (await promptContext($)).blocks.find((b: any) => b.name === 'bitfrostInfo')?.text
+const submit = ($: any) => $.prompt.submit({ text: 'Check the parser.' })
+const compact = ($: any, agentId?: string) => $.session.compact({ trigger: 'manual', messages: COMPACT_ROWS, ...(agentId ? { agentId } : {}) })
+
+// The harness reserves session.load's successful result for core. Supply it through next.
+const conversationHooks = () => {
+  const hooks: Record<string, (...args: any[]) => any> = {}
+  register((name: string, handler: unknown) => {
+    if (typeof handler === 'function') hooks[name] = handler as (...args: any[]) => any
+  })
+  const health = { version: '0.7.1', update: null as UpdateStatus | null, newSettings: [] }
+  const replies: Record<string, object> = {
+    '/health': health, '/leases': { leaseId: 'lease-1' }, '/agents': { agents: [SOL], nameTable: NAME_TABLE, at: 1 },
+  }
+  let tick: () => void
+  let invalidated: (() => void) | undefined
+  const $ = {
+    env: { get: async () => undefined },
+    session: { id: async () => 'main-1', messages: async () => [] },
+    process: { run: async () => ({ exitCode: 0, stdout: SOCK }) },
+    fs: { read: async () => JSON.stringify({ version: '0.7.1' }) },
+    http: { fetch: async (url: string) => {
+      const path = new URL(url).pathname
+      const reply = path === '/leases/lease-1' ? { ...health, ok: true, agentsAt: 1 } : replies[path]
+      return { ok: true, text: JSON.stringify(reply) }
+    } },
+    clock: { every: (_: number, callback: () => void) => { tick = callback; return { cancel() {} } } },
+    ui: { invalidate: () => invalidated?.(), log() {} },
+    agent: { register: async () => undefined },
+    tool: { register: async () => undefined },
+  }
+  return {
+    health,
+    start: () => hooks['session.start']($, { cwd: '/proj' }, (e: any) => ({ cwd: e.cwd })),
+    context: () => hooks['prompt.context']($, { blocks: [] }, (e: any) => e),
+    submit: () => hooks['prompt.submit']($, { text: 'Check the parser.' }, (e: any) => e),
+    load: (input: any, beforeReturn?: () => Promise<unknown>) => hooks['session.load']($, input, async () => {
+      await beforeReturn?.()
+      return { id: 'main-2' }
+    }),
+    renewed: () => new Promise<void>((resolve) => { invalidated = resolve; tick() }),
+  }
+}
 
 const spawn = ($: any, prompt: string, permissionMode: string | null = 'default', context: { resume?: string; parentAgentId?: string } = {}) =>
   // provider and agentId are what the engine adds for a plugin-registered agent type.
@@ -392,9 +474,101 @@ test('session.start asks bitfrostd for its socket, then health, lease and agents
     },
   ])
 
-  const context = await $.prompt.context({ blocks: [{ name: 'base', text: 'base context' }] } as any)
-  expect(context.blocks.map((b: any) => b.name)).toEqual(['base', 'bitfrostModels'])
-  expect(context.blocks[1].text).toBe(NAME_TABLE)
+  expect((await promptContext($)).blocks).toEqual([
+    { name: 'base', text: 'base context' },
+    { name: 'bitfrostModels', text: NAME_TABLE },
+    { name: 'bitfrostInfo', text: VERSION_INFO },
+  ])
+  expect(w.calls).toHaveLength(3)
+})
+
+test('session.start reads release information from a helper it started', { timeoutMs: 20000 }, async ($, on) => {
+  const w = world(on)
+  w.fake.healthFailure = 'transport'
+  await start($)
+  expect(w.runs.map((a) => a[1])).toContain('ensure')
+  expect(w.calls.map((c) => `${c.method} ${c.path}`)).toEqual(['GET /health', 'GET /health', 'POST /leases', 'GET /agents'])
+  expect(await contextInfo($)).toBe(VERSION_INFO)
+})
+
+test('session.end during helper startup discards the later health reply', { timeoutMs: 20000 }, async ($, on) => {
+  const w = world(on)
+  w.fake.healthFailure = 'transport'
+  w.fake.ensureDelayMs = 1_000
+  w.fake.health.configError = 'invalid config'
+  w.fake.health.newSettings = ['handback']
+  const starting = start($)
+  await w.clock.settle()
+  expect(w.runs.filter((a) => a[1] === 'ensure')).toHaveLength(1)
+
+  await $.session.end({ reason: 'other', sessionId: 'main-1' } as any)
+  const before = w.invalidated.length
+  await w.clock.advance(1_000)
+  await starting
+
+  expect(w.calls.filter((c) => c.path === '/health')).toHaveLength(2)
+  expect(w.posts['/leases']).toBeUndefined()
+  expect(w.invalidated.slice(before)).toEqual([])
+  expect(w.uiLogs).toEqual([])
+  expect(await contextInfo($)).toBeUndefined()
+})
+
+for (const ensureExitCode of [1, 0]) {
+  test(`replacing an older helper publishes no old facts when ${ensureExitCode ? 'ensure fails' : 'the health reread fails'}`, { timeoutMs: 20000 }, async ($, on) => {
+    const w = world(on)
+    w.fake.health.version = '0.7.0'
+    w.fake.health.configError = 'invalid old config'
+    w.fake.health.newSettings = ['handback']
+    w.fake.ensureExitCode = ensureExitCode
+    w.fake.ensureHealthFailure = 'transport'
+    const starting = start($)
+    await w.clock.settle()
+    expect(w.posts['/shutdown']).toHaveLength(1)
+    await w.clock.advance(300)
+    await starting
+
+    expect(w.runs.filter((a) => a[1] === 'ensure')).toHaveLength(1)
+    expect(w.calls.filter((c) => c.path === '/health')).toHaveLength(ensureExitCode ? 1 : 2)
+    expect(w.uiLogs.filter((l) => l.to !== 'debug')).toEqual([])
+    expect(await contextInfo($)).toBeUndefined()
+  })
+}
+
+test('a failed start clears BitFrost info from the previous session', { timeoutMs: 20000 }, async ($, on) => {
+  const w = world(on)
+  await start($)
+  expect(await contextInfo($)).toBe(VERSION_INFO)
+
+  w.fake.healthFailure = 'transport'
+  w.fake.ensureExitCode = 1
+  await start($)
+  expect(await contextInfo($)).toBeUndefined()
+  expect(w.posts['/leases']).toHaveLength(1)
+})
+
+test('BitFrost context shows the update, installed command and plugin version mismatch', { timeoutMs: 20000 }, async ($, on) => {
+  const w = world(on)
+  w.fake.health.version = '1.0.0'
+  w.fake.health.command = INSTALLED_COMMAND
+  w.fake.health.update = { current: '1.0.0', latest: '1.1.0', available: true, checkedAt: 100, error: null }
+  await start($)
+
+  w.contextBlocks.push({ name: 'bitfrostInfo', text: 'old info' })
+  const context = await promptContext($)
+  expect(context.blocks.filter((b: any) => b.name === 'bitfrostInfo')).toEqual([{ name: 'bitfrostInfo', text: [
+    `BitFrost 0.7.1 (helper 1.0.0). Command: ${INSTALLED_COMMAND}`,
+    'New BitFrost version available: 1.1.0. Tell the user once in this conversation and offer to install it with the bitfrost:update skill. Install it only if the user asks.',
+    'This session runs BitFrost plugin 0.7.1 but 1.0.0 is installed. A new Claude Code session picks it up.',
+  ].join('\n') }])
+})
+
+test('BitFrost context identifies an older helper that is still busy', { timeoutMs: 20000 }, async ($, on) => {
+  const w = world(on)
+  w.fake.health.version = '0.7.0'
+  w.fake.health.busy = true
+  await start($)
+  expect(await contextInfo($)).toBe('BitFrost 0.7.1 (helper 0.7.0).\nThis session runs BitFrost plugin 0.7.1 while older helper 0.7.0 is still running.')
+  expect(w.posts['/shutdown']).toBeUndefined()
 })
 
 test('a broken config tells the user once per session, not only the debug log', { timeoutMs: 20000 }, async ($, on) => {
@@ -430,9 +604,10 @@ test('an empty newSettings list does not log a settings notice', { timeoutMs: 20
 
 test('new settings are announced once during repeated health checks in a session', { timeoutMs: 20000 }, async ($, on) => {
   const w = world(on)
-  w.fake.health.newSettings = ['handback', 'review']
+  w.fake.health.newSettings = ['handback', 'auto-mode']
   await start($)
   expect(w.uiLogs.filter((l) => l.text === NEW_SETTINGS_NOTICE)).toHaveLength(1)
+  expect(await contextInfo($)).toBe(`${VERSION_INFO}\nNew BitFrost settings are off until chosen: handback, auto-mode. Offer the bitfrost:update skill to choose them.`)
 
   w.fake.renewalReply = { status: 503, body: { error: 'lease unavailable' } }
   await w.clock.advance(20_000)
@@ -451,6 +626,10 @@ test('with no models to offer, the helper\'s hint reaches the user', { timeoutMs
   expect(said).toHaveLength(1)
   expect(said[0].text).toContain(hint)
   expect(w.registered).toEqual([])
+  expect((await promptContext($)).blocks).toEqual([
+    { name: 'base', text: 'base context' },
+    { name: 'bitfrostInfo', text: VERSION_INFO },
+  ])
 })
 
 test('a Claude model from another app registers under a label that is never a real Claude model id', { timeoutMs: 20000 }, async ($, on) => {
@@ -800,19 +979,332 @@ test('a permission request reaches the user and the decision is posted back', { 
   expect(textsOf(s4.chunks)[0]).toStartWith('Auto mode allowed GPT-6-Sol to run npm run build')
 })
 
+test('lease renewals invalidate context only when release information changes the text', { timeoutMs: 20000 }, async ($, on) => {
+  const w = world(on)
+  const update = { current: '0.7.1', latest: '0.7.1', available: false, checkedAt: 100, error: null }
+  w.fake.health.update = update
+  await start($)
+  expect(await contextInfo($)).toBe(VERSION_INFO)
+  const before = w.invalidated.length
+  const callsBefore = w.calls.length
+
+  await w.clock.advance(10_000)
+  w.fake.health.update = { ...update, checkedAt: 200 }
+  await w.clock.advance(10_000)
+  expect(w.invalidated.slice(before)).toEqual([])
+  expect(await contextInfo($)).toBe(VERSION_INFO)
+
+  w.fake.health.update = { ...update, latest: '1.0.0', available: true, checkedAt: 300 }
+  await w.clock.advance(10_000)
+  expect(w.invalidated.slice(before)).toEqual(['prompt.context'])
+  expect(await contextInfo($)).toBe(`${VERSION_INFO}\nNew BitFrost version available: 1.0.0. Tell the user once in this conversation and offer to install it with the bitfrost:update skill. Install it only if the user asks.`)
+
+  await w.clock.advance(10_000)
+  expect(w.invalidated.slice(before)).toEqual(['prompt.context'])
+  w.fake.health.update = null
+  await w.clock.advance(10_000)
+  expect(w.invalidated.slice(before)).toEqual(['prompt.context', 'prompt.context'])
+  expect(await contextInfo($)).toBe(VERSION_INFO)
+  expect(w.calls.slice(callsBefore).map((c) => `${c.method} ${c.path}`)).toEqual(Array(5).fill(`POST /leases/${w.leaseId}`))
+})
+
+test('a first submit and a submit with unchanged context attach no note', { timeoutMs: 20000 }, async ($, on) => {
+  const w = world(on)
+  await start($)
+  w.fake.health.update = RELEASE_AVAILABLE
+  await w.clock.advance(10_000)
+  const calls = w.calls.length
+
+  expect((await submit($)).context).toBeUndefined()
+  expect(await contextInfo($)).toBe(`${VERSION_INFO}\n${RELEASE_NOTICE}`)
+  expect((await submit($)).context).toBeUndefined()
+  expect(w.calls).toHaveLength(calls)
+})
+
+test('the next prompt attaches a new release once and keeps earlier context', {
+  timeoutMs: 20000,
+  plugins: [{
+    name: 'prompt-context-prefix',
+    tier: 'prepend',
+    register(on) {
+      on('prompt.submit', ($, e, next) => next({ ...e, context: ['Earlier context', 'One more entry'] }))
+    },
+  }],
+}, async ($, on) => {
+  const w = world(on)
+  await start($)
+  expect(await contextInfo($)).toBe(VERSION_INFO)
+  w.fake.health.update = RELEASE_AVAILABLE
+  await w.clock.advance(10_000)
+
+  // A cache rebuild alone does not deliver an updated copy.
+  expect(await contextInfo($)).toBe(`${VERSION_INFO}\n${RELEASE_NOTICE}`)
+  expect((await submit($)).context).toEqual(['Earlier context', 'One more entry', `BitFrost update: ${VERSION_INFO}\n${RELEASE_NOTICE}`])
+  expect((await submit($)).context).toEqual(['Earlier context', 'One more entry'])
+})
+
+test('a dropped prompt leaves the release notice pending', { timeoutMs: 20000 }, async ($, on) => {
+  const w = world(on)
+  await start($)
+  await promptContext($)
+  w.fake.health.update = RELEASE_AVAILABLE
+  await w.clock.advance(10_000)
+
+  w.dropPrompt = true
+  expect((await submit($)).drop).toBe('Prompt dropped')
+  w.dropPrompt = false
+  expect((await submit($)).context).toEqual([`BitFrost update: ${VERSION_INFO}\n${RELEASE_NOTICE}`])
+  expect((await submit($)).context).toBeUndefined()
+})
+
+test('an identical earlier entry does not count as delivery when the appended note is stripped', {
+  timeoutMs: 20000,
+  plugins: [{
+    name: 'prompt-context-prefix',
+    tier: 'prepend',
+    register(on) {
+      on('prompt.submit', ($, e, next) => next({ ...e, context: [e.text] }))
+    },
+  }],
+}, async ($, on) => {
+  const w = world(on)
+  await start($)
+  await promptContext($)
+  w.fake.health.update = RELEASE_AVAILABLE
+  await w.clock.advance(10_000)
+  const withEarlier = () => $.prompt.submit({ text: RELEASE_NOTE })
+
+  w.stripPromptNote = true
+  expect((await withEarlier()).context).toEqual([RELEASE_NOTE])
+  w.stripPromptNote = false
+  expect((await withEarlier()).context).toEqual([RELEASE_NOTE, RELEASE_NOTE])
+  expect((await withEarlier()).context).toEqual([RELEASE_NOTE])
+})
+
+test('overlapping submits keep the change pending until one delivers it', { timeoutMs: 20000 }, async ($, on) => {
+  const w = world(on)
+  await start($)
+  await promptContext($)
+  w.fake.health.update = RELEASE_AVAILABLE
+  await w.clock.advance(10_000)
+
+  w.beforePromptReturn = async (e) => {
+    if (e.text === 'First prompt.') await w.clock.sleep(1_000)
+  }
+  const first = $.prompt.submit({ text: 'First prompt.' })
+  await w.clock.settle()
+  expect((await submit($)).context).toEqual([RELEASE_NOTE])
+  w.dropPrompt = true
+  await w.clock.advance(1_000)
+  expect((await first).drop).toBe('Prompt dropped')
+  w.dropPrompt = false
+  expect((await submit($)).context).toBeUndefined()
+})
+
+test('info and model changes enter beside the prompt in one note', { timeoutMs: 20000 }, async ($, on) => {
+  const w = world(on)
+  await start($)
+  await promptContext($)
+  const table = `${NAME_TABLE}\nsol = bitfrost:gpt-6-sol (Codex)`
+  w.fake.health.update = RELEASE_AVAILABLE
+  w.fake.agentsReply = { agents: [SOL], nameTable: table, at: 2 }
+  await w.clock.advance(10_000)
+
+  expect((await submit($)).context).toEqual([`${RELEASE_NOTE}\n\nBitFrost subagents changed. Current names:\n${table}`])
+  expect((await submit($)).context).toBeUndefined()
+})
+
+test('saving the last new setting sends the current info without a settings line', { timeoutMs: 20000 }, async ($, on) => {
+  const w = world(on)
+  w.fake.health.newSettings = ['auto-mode']
+  await start($)
+  expect(await contextInfo($)).toContain('New BitFrost settings are off until chosen: auto-mode.')
+
+  w.fake.health.newSettings = []
+  await w.clock.advance(10_000)
+  expect((await submit($)).context).toEqual([`BitFrost update: ${VERSION_INFO}`])
+  expect((await submit($)).context).toBeUndefined()
+})
+
+test('the context reread after compaction makes a submit note redundant', { timeoutMs: 20000 }, async ($, on) => {
+  const w = world(on)
+  await start($)
+  await promptContext($)
+  w.fake.health.update = RELEASE_AVAILABLE
+  await w.clock.advance(10_000)
+  w.beforeCompactReturn = async () => {
+    expect(await contextInfo($)).toBe(`${VERSION_INFO}\n${RELEASE_NOTICE}`)
+  }
+
+  expect((await compact($)).messages).toEqual(COMPACT_ROWS)
+  expect((await submit($)).context).toBeUndefined()
+})
+
+test('compaction without a context hook rerun compares against the cached answer', { timeoutMs: 20000 }, async ($, on) => {
+  const w = world(on)
+  await start($)
+  await promptContext($)
+  await compact($)
+  expect((await submit($)).context).toBeUndefined()
+
+  w.fake.health.update = RELEASE_AVAILABLE
+  await w.clock.advance(10_000)
+  await compact($)
+  expect((await submit($)).context).toEqual([RELEASE_NOTE])
+  expect((await submit($)).context).toBeUndefined()
+
+  w.fake.health.update = null
+  await w.clock.advance(10_000)
+  expect(await contextInfo($)).toBe(VERSION_INFO)
+  await compact($)
+  expect((await submit($)).context).toBeUndefined()
+})
+
+test('subagent compaction leaves the main conversation context unchanged', { timeoutMs: 20000 }, async ($, on) => {
+  const w = world(on)
+  await start($)
+  await promptContext($)
+  w.fake.health.update = RELEASE_AVAILABLE
+  await w.clock.advance(10_000)
+  expect(await contextInfo($)).toBe(`${VERSION_INFO}\n${RELEASE_NOTICE}`)
+  await compact($, 'claude-agent')
+  expect((await submit($)).context).toEqual([RELEASE_NOTE])
+})
+
+test('clear without a context hook rerun compares against the cached answer', { timeoutMs: 20000 }, async () => {
+  const w = conversationHooks()
+  await w.start()
+  await w.context()
+  expect(await w.load({ messages: [] })).toEqual({ id: 'main-2' })
+  expect((await w.submit()).context).toBeUndefined()
+
+  w.health.update = RELEASE_AVAILABLE
+  await w.renewed()
+  await w.load({ messages: [] })
+  expect((await w.submit()).context).toEqual([RELEASE_NOTE])
+  expect((await w.submit()).context).toBeUndefined()
+})
+
+test('the context reread after clear makes a submit note redundant', { timeoutMs: 20000 }, async () => {
+  const w = conversationHooks()
+  await w.start()
+  await w.context()
+  w.health.update = RELEASE_AVAILABLE
+  await w.renewed()
+
+  expect(await w.load({ messages: [] }, w.context)).toEqual({ id: 'main-2' })
+  expect((await w.submit()).context).toBeUndefined()
+})
+
+test('resume, branch and rewind each attach the current context once', { timeoutMs: 20000 }, async () => {
+  const w = conversationHooks()
+  const rows = [{ role: 'user', handle: 'kept-message' }]
+  await w.start()
+  await w.context()
+  for (const input of [{ id: 'saved' }, { messages: rows }, { id: 'main-1', messages: rows }]) {
+    expect(await w.load(input)).toEqual({ id: 'main-2' })
+    expect((await w.submit()).context).toEqual([`BitFrost update: ${VERSION_INFO}\n\n${MODELS_NOTE}`])
+    expect((await w.submit()).context).toBeUndefined()
+  }
+})
+
+test('starting on an existing transcript attaches the current context without a context hook run', { timeoutMs: 20000 }, async ($, on) => {
+  const w = world(on)
+  w.startupRows = MAIN_ROWS
+  w.fake.health.update = RELEASE_AVAILABLE
+  await start($)
+  expect((await submit($)).context).toEqual([`${RELEASE_NOTE}\n\n${MODELS_NOTE}`])
+  expect((await submit($)).context).toBeUndefined()
+})
+
+test('renewing refreshes the helper version and pending settings in one invalidation', { timeoutMs: 20000 }, async ($, on) => {
+  const w = world(on)
+  await start($)
+  const before = w.invalidated.length
+  const lease = w.leaseId
+  const upgraded = 'BitFrost 0.7.1 (helper 1.0.0).'
+  const mismatch = 'This session runs BitFrost plugin 0.7.1 but 1.0.0 is installed. A new Claude Code session picks it up.'
+  const pending = 'New BitFrost settings are off until chosen: auto-mode. Offer the bitfrost:update skill to choose them.'
+  w.fake.health.version = '1.0.0'
+  w.fake.health.newSettings = ['auto-mode']
+
+  await w.clock.advance(10_000)
+  expect(await contextInfo($)).toBe([upgraded, pending, mismatch].join('\n'))
+  expect(w.invalidated.slice(before)).toEqual(['prompt.context'])
+
+  await w.clock.advance(10_000)
+  expect(w.invalidated.slice(before)).toEqual(['prompt.context'])
+
+  w.fake.health.newSettings = []
+  await w.clock.advance(10_000)
+  expect(await contextInfo($)).toBe([upgraded, mismatch].join('\n'))
+  expect(w.invalidated.slice(before)).toEqual(['prompt.context', 'prompt.context'])
+  expect(w.calls.filter((c) => c.path === '/health')).toHaveLength(1)
+  expect(w.posts[`/leases/${lease}`]).toHaveLength(3)
+})
+
+test('a lost lease rereads health and invalidates once when the installed command appears', { timeoutMs: 20000 }, async ($, on) => {
+  const w = world(on)
+  await start($)
+  const before = w.invalidated.length
+  const callsBefore = w.calls.length
+  const lease = w.leaseId
+  w.fake.health.command = INSTALLED_COMMAND
+  w.fake.renewalReply = { status: 404, body: { error: 'lease lost' } }
+
+  await w.clock.advance(10_000)
+  expect(w.calls.slice(callsBefore).map((c) => `${c.method} ${c.path}`)).toEqual([
+    `POST /leases/${lease}`, 'GET /health', 'POST /leases',
+  ])
+  expect(w.leaseId).not.toBe(lease)
+  expect(await contextInfo($)).toBe(`${VERSION_INFO} Command: ${INSTALLED_COMMAND}`)
+  expect(w.invalidated.slice(before)).toEqual(['prompt.context'])
+
+  w.fake.renewalReply = null
+  await w.clock.advance(10_000)
+  expect(await contextInfo($)).toBe(`${VERSION_INFO} Command: ${INSTALLED_COMMAND}`)
+  expect(w.invalidated.slice(before)).toEqual(['prompt.context'])
+})
+
+test('overlapping failed renewals start the helper and acquire a replacement lease once', { timeoutMs: 20000 }, async ($, on) => {
+  const w = world(on)
+  await start($)
+  const lease = w.leaseId
+  w.fake.renewalReply = { status: 503, body: { error: 'lease unavailable' } }
+  w.fake.healthFailure = 'transport'
+  w.fake.ensureDelayMs = 15_000
+  w.fake.health.command = INSTALLED_COMMAND
+
+  await w.clock.advance(10_000)
+  await w.clock.settle()
+  await w.clock.advance(10_000)
+  await w.clock.settle()
+  expect(w.posts[`/leases/${lease}`]).toHaveLength(2)
+  expect(w.runs.filter((a) => a[1] === 'ensure')).toHaveLength(1)
+
+  await w.clock.advance(5_000)
+  await w.clock.settle()
+  expect(w.runs.filter((a) => a[1] === 'ensure')).toHaveLength(1)
+  expect(w.posts['/leases']).toHaveLength(2)
+  expect(w.calls.filter((c) => c.path === '/health')).toHaveLength(3)
+  expect(await contextInfo($)).toBe(`${VERSION_INFO} Command: ${INSTALLED_COMMAND}`)
+})
+
 test('a lease renewal picks up models the helper adds or drops mid-session', { timeoutMs: 20000 }, async ($, on) => {
   const w = world(on)
   await start($)
+  await promptContext($)
+  const before = w.invalidated.length
   const listings = () => w.calls.filter((c) => c.path === '/agents').length
   const offered = (name: string) =>
     $.agent.offer({ agent: `bitfrost:${name}`, description: '', source: 'plugin', provider: { plugin: 'bitfrost@local', tier: 'user' } } as any)
   expect(w.registered.map((r) => r.name)).toEqual(['gpt-6-sol'])
-  expect(w.invalidated).toEqual(['prompt.context'])
 
   // An unchanged list costs a renewal and nothing more.
   await w.clock.advance(10_000)
   expect(w.posts[`/leases/${w.leaseId}`]).toHaveLength(1)
   expect(listings()).toBe(1)
+  expect(w.invalidated.slice(before)).toEqual([])
 
   const SOL61 = { ...SOL, name: 'gpt-6-1-sol', model: 'gpt-6.1-sol', displayName: 'GPT-6.1-Sol', aliases: ['sol6.1'], family: 'gpt-6.1' }
   const table = 'bitfrost models: sol6.1 = bitfrost:gpt-6-1-sol (Codex)'
@@ -820,9 +1312,11 @@ test('a lease renewal picks up models the helper adds or drops mid-session', { t
   await w.clock.advance(10_000)
   expect(listings()).toBe(2)
   expect(w.registered.map((r) => r.name)).toEqual(['gpt-6-sol', 'gpt-6-1-sol'])
-  expect(w.invalidated).toEqual(['prompt.context', 'prompt.context'])
-  const context = await $.prompt.context({ blocks: [{ name: 'base', text: 'base context' }] } as any)
-  expect(context.blocks.at(-1)).toEqual({ name: 'bitfrostModels', text: table })
+  expect(w.invalidated.slice(before)).toEqual(['prompt.context'])
+  expect((await submit($)).context).toEqual([`BitFrost subagents changed. Current names:\n${table}`])
+  expect((await submit($)).context).toBeUndefined()
+  const context = await promptContext($)
+  expect(context.blocks.find((b: any) => b.name === 'bitfrostModels')?.text).toBe(table)
 
   // Claude Code can't unregister a type, so the dropped one stays hidden instead.
   expect(await offered('gpt-6-1-sol')).toEqual({ isOffered: true })
@@ -836,12 +1330,18 @@ test('a lease renewal picks up models the helper adds or drops mid-session', { t
   await w.clock.advance(10_000)
   expect(listings()).toBe(3)
   expect(w.registered).toHaveLength(2)
-  expect(w.invalidated).toHaveLength(2)
+  expect(w.invalidated.slice(before)).toEqual(['prompt.context'])
+
+  w.fake.agentsReply = { agents: [], nameTable: '', at: 4 }
+  await w.clock.advance(10_000)
+  expect((await submit($)).context).toEqual(['BitFrost subagents changed. No models are currently available.'])
+  expect((await submit($)).context).toBeUndefined()
 })
 
 test('session.end returns the lease and drops the session\'s agents',{ timeoutMs: 20000 }, async ($, on) => {
   const w = world(on)
   await start($)
+  expect(await contextInfo($)).toBe(VERSION_INFO)
 
   w.fake.queue.push({ events: [], items: {}, approvals: [] })
   const spawned = await spawn($, 'fix the failing test')
@@ -865,8 +1365,8 @@ test('session.end returns the lease and drops the session\'s agents',{ timeoutMs
   expect(w.uiLogs.filter((l) => l.text.includes('bitfrost: spawning'))).toHaveLength(1)
   expect(w.bottomSpawns[1].description).toBe('fix the suite')
 
-  const context = await $.prompt.context({ blocks: [{ name: 'base', text: 'base context' }] } as any)
-  expect(context.blocks.map((b: any) => b.name)).toEqual(['base'])
+  w.contextBlocks.push({ name: 'bitfrostInfo', text: VERSION_INFO })
+  expect((await promptContext($)).blocks).toEqual([{ name: 'base', text: 'base context' }])
 })
 
 // Spawns a subagent over a scripted session; withHandback adds the instruction auto mode sends.
@@ -1938,6 +2438,29 @@ test('the status, messages and send tools find an agent by id, session id or nam
   expect(context.blocks.at(-1).name).toBe('bitfrostTools')
   expect(context.blocks.at(-1).text).toContain('mcp__bitfrost__send')
   expect(context.blocks.at(-1).text).toContain('mcp__bitfrost__approve')
+})
+
+test('BitFrost tool context uses the current session tool IDs', { timeoutMs: 20000 }, async ($, on) => {
+  const w = world(on)
+  const toolContext = async () => (await promptContext($)).blocks.find((b: any) => b.name === 'bitfrostTools')?.text
+
+  w.fake.toolPrefix = 'mcp__custom'
+  await start($)
+  await promptContext($)
+  await spawn($, 'fix the parser')
+  const note = (await submit($)).context
+  const first = await toolContext()
+  expect(note).toEqual([first])
+  expect((await submit($)).context).toBeUndefined()
+  for (const tool of ['status', 'messages', 'send', 'approve']) expect(first).toContain(`mcp__custom__${tool}`)
+
+  await $.session.end({ reason: 'other', sessionId: 'main-1' } as any)
+  w.fake.toolPrefix = 'mcp__later'
+  await start($)
+  await spawn($, 'fix the lexer')
+  const second = await toolContext()
+  for (const tool of ['status', 'messages', 'send', 'approve']) expect(second).toContain(`mcp__later__${tool}`)
+  expect(second).not.toContain('mcp__custom__')
 })
 
 test('a model\'s SendMessage to a running agent goes to the app session, once, with a receipt', { timeoutMs: 20000 }, async ($, on) => {

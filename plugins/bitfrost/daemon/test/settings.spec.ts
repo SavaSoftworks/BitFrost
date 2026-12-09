@@ -10,6 +10,7 @@ import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { FEATURES, findFeature, pendingFeatures, type Feature } from '../features.ts'
 import { NEED_TERMINAL, setupFeatures as setupCurrentFeatures } from '../settings.ts'
+import { settingsPlan } from '../settings-plan.ts'
 import { fakeTerminal } from './fake-terminal.ts'
 import { useTestSettings } from './fixtures/settings.ts'
 
@@ -214,9 +215,9 @@ test('setupFeatures creates a missing config and parent directories with private
   assert.equal(fs.statSync(file).mode & 0o777, 0o600)
 })
 
-function cli(dir: string, args: string[]) {
+function cli(dir: string, args: string[], input?: string) {
   return spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', DAEMON, ...args], {
-    detached: true, stdio: 'ignore', timeout: 10_000,
+    detached: true, encoding: 'utf8', input, timeout: 10_000,
     env: {
       ...process.env, HOME: dir, NO_COLOR: '1',
       XDG_CONFIG_HOME: path.join(dir, 'config'), XDG_DATA_HOME: path.join(dir, 'data'), XDG_CACHE_HOME: path.join(dir, 'cache'),
@@ -224,6 +225,114 @@ function cli(dir: string, args: string[]) {
     },
   })
 }
+
+function jsonSetup(t: TestContext, raw: Record<string, unknown>) {
+  const { dir } = tempConfig(t)
+  const file = path.join(dir, 'config', 'bitfrost', 'config.json')
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, JSON.stringify(raw))
+  const run = (args: string[], input?: string) => {
+    const result = cli(dir, ['setup', ...args], input)
+    assert.ifError(result.error)
+    assert.equal(result.signal, null)
+    assert.equal(result.stderr, '')
+    return { status: result.status, body: JSON.parse(result.stdout) }
+  }
+  return { file, run }
+}
+
+test('setup --plan reports no pending settings and does not save', (t) => {
+  const { run, file } = jsonSetup(t, { ...answered, settingsUpToDate: false })
+  const original = fs.readFileSync(file, 'utf8')
+  const { status, body } = run(['--plan'])
+  assert.equal(status, 0)
+  assert.match(body.revision, /^[a-f0-9]{64}$/)
+  assert.deepEqual(body, { revision: body.revision, steps: [] })
+  assert.equal(fs.readFileSync(file, 'utf8'), original)
+})
+
+test('setup --plan distinguishes defaults, answers and conditional readiness', (t) => {
+  const { run } = jsonSetup(t, { handback: { enabled: false } })
+  const plan = (args: string[], input?: string) => {
+    const { status, body } = run(['--plan', ...args], input)
+    assert.equal(status, 0)
+    return body.steps.map(({ key, value, answered, ready }: any) => [key, value, answered, ready])
+  }
+  assert.deepEqual(plan([]), [['method', 'review', false, true], ['model', 'sonnet', false, false]])
+  assert.deepEqual(plan(['--answers', '{"autoMode":{"method":"yolo","model":"bad"}}']), [
+    ['method', 'yolo', true, false], ['model', 'sonnet', false, true],
+  ])
+  assert.deepEqual(plan(['--answers', '-'], '{"autoMode":{"method":"orchestrator","model":"opus"}}'), [
+    ['method', 'orchestrator', true, false],
+  ])
+})
+
+test('a function condition waits for all earlier visible questions', async (t) => {
+  const feature: Feature = {
+    id: 'preview', key: 'preview', title: 'Preview', since: '0.1.0',
+    questions: [
+      { key: 'enabled', type: 'confirm', prompt: 'Enable preview?', default: true },
+      { key: 'alerts', type: 'confirm', prompt: 'Show alerts?', default: false },
+      { key: 'hidden', type: 'confirm', prompt: 'Turn off any alerts?', default: false, when: { key: 'enabled', equals: false } },
+      { key: 'confirm', type: 'confirm', prompt: 'Confirm preview?', default: false,
+        when: (answers) => Object.keys(answers).includes('enabled') && answers.enabled === true },
+    ],
+  }
+  const original = [...FEATURES]
+  FEATURES.push(feature)
+  t.after(() => FEATURES.splice(0, FEATURES.length, ...original))
+
+  const partial = await settingsPlan(answered, { preview: { enabled: true } }, false, true)
+  assert.deepEqual(partial.steps.map((s) => [s.key, s.answered, s.ready]), [
+    ['enabled', true, false], ['alerts', false, true], ['confirm', false, false],
+  ])
+  const ready = await settingsPlan(answered, { preview: { enabled: true, alerts: false } }, false, true)
+  assert.deepEqual(ready.steps.map((s) => [s.key, s.answered, s.ready]), [
+    ['enabled', true, false], ['alerts', true, false], ['confirm', false, true],
+  ])
+})
+
+test('setup --plan prints JSON errors for malformed answers and invalid config', (t) => {
+  const { run, file } = jsonSetup(t, answered)
+  const malformed = run(['--plan', '--answers', '{'])
+  assert.equal(malformed.status, 1)
+  assert.deepEqual(Object.keys(malformed.body), ['error', 'code'])
+  assert.equal(typeof malformed.body.error, 'string')
+  assert.equal(malformed.body.code, 'bad_request')
+  const missingArgument = run(['--plan', '--answers'])
+  assert.equal(missingArgument.status, 1)
+  assert.equal(missingArgument.body.code, 'bad_request')
+  fs.writeFileSync(file, '{"updateCheck":"false"}')
+  const invalid = run(['--plan'])
+  assert.equal(invalid.status, 1)
+  assert.equal(invalid.body.code, 'config_invalid')
+  assert.match(invalid.body.error, /updateCheck must be a boolean/)
+})
+
+test('setup --apply saves strict answers from stdin and recomputes pending settings', (t) => {
+  const settings = { autoMode: {}, retention: { eventsDays: 8 } }
+  const { file, run } = jsonSetup(t, settings)
+  const { body: { revision } } = run(['--plan'])
+  assert.deepEqual(run(['--apply', '--revision', revision, '--answers', '-'], '{"handback":{"enabled":false,"model":"unused"}}'), {
+    status: 0, body: { ok: true, saved: ['Official handback'], newSettings: [] },
+  })
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), {
+    ...settings, handback: { enabled: false, effort: 'low' }, settingsUpToDate: true,
+  })
+})
+
+test('setup --apply rejects invalid answers and revision conflicts without writing', (t) => {
+  const { file, run } = jsonSetup(t, { autoMode: {} })
+  const { body: { revision } } = run(['--plan'])
+  const original = fs.readFileSync(file, 'utf8')
+  const invalid = run(['--apply', '--revision', revision, '--answers', '{"handback":{"enabled":true,"model":"bad"}}'])
+  assert.deepEqual(invalid, { status: 1, body: { error: 'Official handback: choose a valid answer for Model', code: 'bad_request' } })
+  assert.equal(fs.readFileSync(file, 'utf8'), original)
+  fs.appendFileSync(file, '\n')
+  const conflict = run(['--apply', '--revision', revision, '--answers', '{"handback":{"enabled":false}}'])
+  assert.deepEqual(conflict, { status: 1, body: { error: 'Config changed; reopen Configure new settings', code: 'conflict', conflict: true } })
+  assert.equal(fs.readFileSync(file, 'utf8'), original + '\n')
+})
 
 test('CLI setup --new exits 3 in a detached child with no terminal and a temporary XDG_CONFIG_HOME', (t) => {
   const config = tempConfig(t)
