@@ -32,7 +32,7 @@ namespace bf {
     inline constexpr std::array<HomeItem, 3> home_items{
         {{"Models", Page::Models}, {"Settings", Page::Settings}, {"Status", Page::Status}}
     };
-    enum class Focus { Home, Sidebar, List, Popup, Editor };
+    enum class Focus { Home, Sidebar, List, Popup, Slider, Editor };
     class App {
         struct Request {
             std::string method, context;
@@ -85,6 +85,11 @@ namespace bf {
         void draw_configuration(Grid &);
         ModelList model_rows;
         int section_selection = 0, item_selection = 0, popup_selection = 0;
+        struct SliderTarget {
+            Json key, value;
+            int index;
+        };
+        std::optional<SliderTarget> slider_target;
         GroupedList provider_view, setting_rows, helper_rows;
         ListView section_view, status_view, popup_view;
         int stats_tab = 0, sidebar_visible = 1, list_visible = 1, popup_visible = 1;
@@ -162,6 +167,9 @@ namespace bf {
         void enter_page(Page);
         void back();
         void write_setting(const Json &, Json value);
+        void set_slider_option(int index);
+        int slider_selection(const Json &) const;
+        void flush_slider_target();
         void start_editor(const Json &, bool add = false);
         void edit(const Input &);
         const Json &provider() const;
@@ -169,7 +177,7 @@ namespace bf {
         const Json &section() const;
         const Json::Array &visible_items() const;
         void update_setting_rows();
-        Json item() const;
+        const Json &item() const;
         void draw_home(Grid &, double opacity = 1, bool leaving = false);
         void draw_update(Grid &, int menu_width, double opacity);
         void start_update();
@@ -179,6 +187,7 @@ namespace bf {
         void draw_models_popup(Grid &);
         void draw_model_stats(Grid &, int x, int y, int width, int height);
         void draw_settings_popup(Grid &);
+        void draw_slider_popup(Grid &);
         void draw_status(Grid &);
         void draw_subagents(Grid &, int x, int width, int rows);
         void draw_helper(Grid &, int x, int width, int rows);

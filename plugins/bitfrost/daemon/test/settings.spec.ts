@@ -16,11 +16,13 @@ import { useTestSettings } from './fixtures/settings.ts'
 // Existing CLI question tests exercise the original 0.9.1 questions.
 const setupFeatures = (opts: Parameters<typeof setupCurrentFeatures>[0] = {}) => setupCurrentFeatures({ version: '0.9.1', ...opts })
 const handback = findFeature('handback')!
+const autoMode = findFeature('auto-mode')!
 const DAEMON = fileURLToPath(new URL('../bitfrostd.ts', import.meta.url))
+const answered = { handback: { enabled: false }, autoMode: {} }
 
 test('TUI install defers new questions, persists the flag, and never opens a terminal', async (t) => {
   useTestSettings(t)
-  const config = tempConfig(t, { handback: { enabled: false } })
+  const config = tempConfig(t, answered)
   const terminal = () => { assert.fail('a deferred install must not touch /dev/tty') }
   assert.equal(await setupCurrentFeatures({ file: config.file, version: '0.9.1', newOnly: true, defer: true, terminal }), 0)
   assert.equal(JSON.parse(fs.readFileSync(config.file, 'utf8')).settingsUpToDate, true)
@@ -34,7 +36,7 @@ test('TUI install defers new questions, persists the flag, and never opens a ter
 
 test('CLI can complete deferred questions and marks settings up to date', { timeout: 2000 }, async (t) => {
   useTestSettings(t)
-  const config = tempConfig(t, { handback: { enabled: false } })
+  const config = tempConfig(t, answered)
   const fake = fakeTerminal(t, ['\r', '\r', '\r', '\r'])
   assert.equal(await setupCurrentFeatures({ file: config.file, terminal: () => fake.terminal }), 0)
   const raw = JSON.parse(fs.readFileSync(config.file, 'utf8'))
@@ -45,7 +47,7 @@ test('CLI can complete deferred questions and marks settings up to date', { time
 
 test('explicit setup succeeds for that feature while other new settings stay pending', { timeout: 2000 }, async (t) => {
   useTestSettings(t)
-  const config = tempConfig(t, { handback: { enabled: false } })
+  const config = tempConfig(t, answered)
   const fake = fakeTerminal(t, ['n\r'])
   assert.equal(await setupCurrentFeatures({ features: [handback], file: config.file, terminal: () => fake.terminal }), 0)
   const raw = JSON.parse(fs.readFileSync(config.file, 'utf8'))
@@ -117,6 +119,19 @@ test('explicit features re-ask an already declined handback', { timeout: 2000 },
   const fake = fakeTerminal(t, ['y\r', '\r'])
   assert.equal(await setupFeatures({ features: [handback], file: config.file, terminal: () => fake.terminal }), 0)
   assert.deepEqual(config.read(), { handback: { enabled: true, model: 'sonnet', effort: 'low' }, providers: {} })
+})
+
+test('explicit Auto mode setup saves the chosen method and review defaults', { timeout: 2000 }, async (t) => {
+  const config = tempConfig(t, { handback: { enabled: false } })
+  const yolo = fakeTerminal(t, ['\x1b[B\r', '\x1b[B\r'])
+  assert.equal(await setupCurrentFeatures({ features: [autoMode], file: config.file, terminal: () => yolo.terminal }), 0)
+  assert.match(yolo.plainText(), /Which model reviews subagent actions\?/)
+  assert.deepEqual(config.read().autoMode, { method: 'yolo', model: 'opus', effort: 'low' })
+  const orchestrator = fakeTerminal(t, ['\x1b[A\r'])
+  assert.equal(await setupCurrentFeatures({ features: [autoMode], file: config.file, terminal: () => orchestrator.terminal }), 0)
+  assert.doesNotMatch(orchestrator.plainText(), /Which model reviews subagent actions\?/)
+  assert.deepEqual(config.read().autoMode, { method: 'orchestrator', model: 'sonnet', effort: 'low' })
+  assert.equal(JSON.parse(fs.readFileSync(config.file, 'utf8')).settingsUpToDate, true)
 })
 
 test('pending settings without a terminal return NEED_TERMINAL (3), quietly for --new', async (t) => {
@@ -219,7 +234,7 @@ test('CLI setup --new exits 3 in a detached child with no terminal and a tempora
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(config.dir, 'config', 'bitfrost', 'config.json'), 'utf8')), { settingsUpToDate: false })
 })
 
-test('CLI setup alone handles pending settings and setup handback re-asks an answered feature', (t) => {
+test('CLI setup handles pending settings and re-asks answered features by name', (t) => {
   const config = tempConfig(t)
   const pending = cli(config.dir, ['setup'])
   assert.ifError(pending.error)
@@ -228,8 +243,8 @@ test('CLI setup alone handles pending settings and setup handback re-asks an ans
   fs.mkdirSync(path.dirname(file), { recursive: true })
   const original = JSON.stringify({ ...Object.fromEntries(FEATURES.map((f) => [f.key, {}])), handback: { enabled: false }, settingsUpToDate: true }) + '\n'
   fs.writeFileSync(file, original)
-  for (const [args, expected] of [[['setup'], 0], [['setup', '--new'], 0], [['setup', 'handback'], 3]] as [string[], number][]) {
-    const result = cli(config.dir, args)
+  for (const [args, expected] of [[['setup'], 0], [['setup', '--new'], 0], [['setup', 'handback'], 3], [['setup', 'auto-mode'], 3]] as const) {
+    const result = cli(config.dir, [...args])
     assert.ifError(result.error)
     assert.equal(result.status, expected, args.join(' '))
     assert.equal(fs.readFileSync(file, 'utf8'), original)

@@ -14,25 +14,10 @@ import path from 'node:path'
 import { createInterface } from 'node:readline'
 
 const argv = process.argv.slice(2)
-// BitFrost points every run at a log file to learn how it signed in; take it out of argv
-// so the command checks below keep seeing the arguments they expect.
-const logAt = argv.indexOf('--log-file')
-const authLog = logAt === -1 ? null : argv.splice(logAt, 2)[1]
 const scenario = process.env.BITFROST_AGY_SCENARIO ? JSON.parse(fs.readFileSync(process.env.BITFROST_AGY_SCENARIO, 'utf8')) : {}
 const log = (entry) => process.env.BITFROST_AGY_LOG && fs.appendFileSync(process.env.BITFROST_AGY_LOG, JSON.stringify(entry) + '\n')
 const out = (obj) => process.stdout.write(JSON.stringify(obj) + '\n')
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-
-// The real app says how it signed in within a second of starting, before it reads any input.
-const authMethod = scenario.authMethod === undefined ? 'gemini_api_key' : scenario.authMethod
-const writeAuth = (method = authMethod) => {
-  if (!authLog || method === null) return
-  const d = new Date()
-  const p = (n, w) => String(n).padStart(w, '0')
-  fs.appendFileSync(authLog, `I${p(d.getMonth() + 1, 2)}${p(d.getDate(), 2)} ${p(d.getHours(), 2)}:${p(d.getMinutes(), 2)}:${p(d.getSeconds(), 2)}.${p(d.getMilliseconds(), 6)}       1 server_oauth.go:204] applyAuthResult: email=test@example.com, authMethod=${method}, quotaProject=\n`)
-}
-if (scenario.authDelayMs) setTimeout(() => writeAuth(), scenario.authDelayMs)
-else writeAuth()
 
 if (argv[0] === 'models') {
   if (scenario.modelsError) {
@@ -56,14 +41,19 @@ const skip = argv.includes('--dangerously-skip-permissions')
 const turns = [...((resumed ? scenario.resumed : scenario.turns) ?? [])]
 let step = resumed ? 100 : 0
 let invocation = 0
-let denied = []
-log({ args: argv, authLog, pid: process.pid, cwd: process.cwd(), env: { socket: process.env.BITFROST_SOCKET, token: process.env.BITFROST_AGY_TOKEN, mark: process.env.BITFROST_AGY_PROC, node: process.env.BITFROST_NODE } })
+const denied = []
+log({ args: argv, pid: process.pid, cwd: process.cwd(), env: { socket: process.env.BITFROST_SOCKET, token: process.env.BITFROST_AGY_TOKEN, mark: process.env.BITFROST_AGY_PROC, node: process.env.BITFROST_NODE } })
+
+if (scenario.startupError) {
+  process.stderr.write(scenario.startupError + '\n')
+  process.exit(1)
+}
 
 process.on('SIGINT', () => {
   log({ signal: 'SIGINT' })
   if (scenario.ignoreInt) return
   process.stderr.write('error: interrupted\n')
-  out({ event: 'result', result: { conversation_id: conversation, status: 'ERROR', response: '', error: 'interrupted' } })
+  out({ event: 'result', result: { conversation_id: conversation, status: 'ERROR', response: '', error: 'interrupted', denied_actions: denied } })
   process.exit(1)
 })
 
@@ -101,14 +91,14 @@ async function preInvocation() {
 }
 
 // Returns the error text that blocks the call, or null when it may run.
-async function preToolUse(index, name, args) {
+async function preToolUse(index, name, args, { allow, refusal } = {}) {
   const r = await runHook('PreToolUse', { stepIdx: index, toolCall: { name, args } })
   if (r.code !== 0) return `JSON hook failed: exit status ${r.code}, stderr: ${r.err}`
   const reply = r.out.trim() ? JSON.parse(r.out) : null
   if (reply && reply.decision !== 'allow') return `tool call denied by pre-tool hook: ${reply.reason ?? ''}`
-  if (!reply && !skip && !['view_file', 'list_dir'].includes(name)) {
-    denied.push({ action: 'command', display_name: 'RunCommand' })
-    return 'auto-denied'
+  if (!reply && !skip && !allow && scenario.toolPermission !== 'always-proceed' && !['view_file', 'read_file', 'list_dir'].includes(name)) {
+    denied.push(refusal ?? [name === 'run_command' ? 'RunCommand' : name, args.CommandLine ?? args.TargetFile ?? args.Path].filter(Boolean).join(' '))
+    return 'refused by Antigravity permission settings'
   }
   return null
 }
@@ -132,21 +122,31 @@ async function scripted(steps, text) {
       const index = step++
       out({ event: 'step_update', step_update: { conversation_id: conversation, step_index: index, state: 'DONE', step_type: 'agent_response', usage: usage(index) } })
       const tool = step++
-      const shown = s.shown ?? s.args
-      out({ event: 'step_update', step_update: { conversation_id: conversation, step_index: tool, state: 'ACTIVE', step_type: 'tool', tool_name: s.tool, tool_info: { name: s.tool, parameters: shown } } })
-      const blocked = await preToolUse(tool, s.tool, s.args)
+      const pathTool = ['read_file', 'edit_file', 'write_file'].includes(s.tool)
+      const args = pathTool && typeof s.args?.Path === 'string'
+        ? { ...s.args, Path: path.resolve(s.args.Path) }
+        : s.args
+      const shown = s.shown ?? (pathTool ? { Path: args?.Path } : args)
+      if (!s.doneOnly) out({ event: 'step_update', step_update: { conversation_id: conversation, step_index: tool, state: 'ACTIVE', step_type: 'tool', tool_name: s.tool, tool_info: { name: s.tool, parameters: shown } } })
+      const blocked = s.skipToolHook ? null : await preToolUse(tool, s.tool, args, s)
+      if (s.bufferedText) {
+        response = s.bufferedText
+        out({ event: 'step_update', step_update: { conversation_id: conversation, step_index: index, state: 'DONE', step_type: 'agent_response', text_delta: response } })
+      }
       if (!blocked && s.write) fs.writeFileSync(path.resolve(process.cwd(), s.write[0]), s.write[1])
       if (!blocked && s.block) await new Promise(() => {})
-      const error = blocked && blocked !== 'auto-denied' ? { type: 'TOOL_ERROR', message: blocked } : undefined
-      out({ event: 'step_update', step_update: { conversation_id: conversation, step_index: tool, state: error ? 'ERROR' : 'DONE', step_type: 'tool', tool_name: s.tool, duration_seconds: 0.25, tool_info: { name: s.tool, parameters: shown, ...(s.output ? { output: s.output } : {}), ...(error ? { error } : {}) } } })
+      const error = blocked && !s.omitToolError ? { type: 'TOOL_ERROR', message: blocked } : undefined
+      out({ event: 'step_update', step_update: { conversation_id: conversation, step_index: tool, state: error && !s.doneOnDeny ? 'ERROR' : 'DONE', step_type: 'tool', tool_name: s.tool, duration_seconds: 0.25, tool_info: { name: s.tool, parameters: shown, ...(s.output ? { output: s.output } : {}), ...(error ? { error } : {}) } } })
+      if (blocked && s.endOnDeny) break
     }
     if (s.block) await new Promise(() => {})
+    if (s.resetDenied) denied.length = 0
     if (s.exit !== undefined) {
       if (s.stderr) process.stderr.write(s.stderr + '\n')
       process.exit(s.exit)
     }
     if (s.error) {
-      out({ event: 'result', result: { conversation_id: conversation, status: 'ERROR', response: '', error: s.error } })
+      out({ event: 'result', result: { conversation_id: conversation, status: 'ERROR', response: '', error: s.error, denied_actions: denied } })
       return
     }
   }
@@ -176,7 +176,6 @@ async function recorded(lines, turn) {
 }
 
 let busy = Promise.resolve()
-let reauthed = false
 let initDone = false
 createInterface({ input: process.stdin }).on('line', (line) => {
   const msg = JSON.parse(line)
@@ -196,12 +195,6 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     }
     out({ event: 'step_update', step_update: { conversation_id: conversation, step_index: step++, state: 'DONE', step_type: 'user_input' } })
     await scripted(turn.steps ?? [], msg.message?.content)
-    // A scenario can sign in again after the first turn, as a switched account would.
-    if (scenario.reauth && !reauthed) {
-      reauthed = true
-      writeAuth(scenario.reauth)
-      log({ reauth: scenario.reauth })
-    }
   })
 })
 process.stdin.on('end', () => busy.then(() => process.exit(0)))

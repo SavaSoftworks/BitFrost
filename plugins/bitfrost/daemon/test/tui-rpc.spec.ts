@@ -144,7 +144,7 @@ function broker(t: any, replies: Record<string, (path: string) => any> = {}) {
 test('broker: wizard drafts are read-only and recap saves all new answers together', async (t) => {
   useTestSettings(t)
   const { rpc, file } = broker(t)
-  fs.writeFileSync(file, JSON.stringify({ handback: { enabled: false }, settingsUpToDate: false, providers: { codex: { bin: '/custom' } } }))
+  fs.writeFileSync(file, JSON.stringify({ handback: { enabled: false }, autoMode: {}, settingsUpToDate: false, providers: { codex: { bin: '/custom' } } }))
   const original = fs.readFileSync(file, 'utf8')
   assert.equal((await rpc('hello', { protocol: 1 })).result.settingsUpToDate, false)
   let plan = (await rpc('settings.pending')).result
@@ -167,7 +167,7 @@ test('broker: wizard drafts are read-only and recap saves all new answers togeth
 test('broker: invalid or incomplete recap and concurrent edits cannot partially save', async (t) => {
   useTestSettings(t)
   const { rpc, file } = broker(t)
-  fs.writeFileSync(file, '{"handback":{"enabled":false},"settingsUpToDate":true}')
+  fs.writeFileSync(file, '{"handback":{"enabled":false},"autoMode":{},"settingsUpToDate":true}')
   const original = fs.readFileSync(file, 'utf8')
   // Missing answers take precedence over a stale stored flag.
   assert.equal((await rpc('hello', { protocol: 1 })).result.settingsUpToDate, false)
@@ -183,8 +183,8 @@ test('broker: invalid or incomplete recap and concurrent edits cannot partially 
 })
 
 test('broker: wizard re-evaluates conditional questions and drops hidden answers', async (t) => {
-  useTestSettings(t, [])
-  const { rpc } = broker(t)
+  const { rpc, file } = broker(t)
+  fs.writeFileSync(file, '{"autoMode":{}}')
   const initial = (await rpc('settings.pending')).result
   assert.equal(initial.steps.length, 1)
   assert.deepEqual(initial.answers.handback, { enabled: false, effort: 'low' })
@@ -195,6 +195,22 @@ test('broker: wizard re-evaluates conditional questions and drops hidden answers
   assert.equal(disabled.steps.length, 1)
   assert.deepEqual(disabled.answers.handback, { enabled: false, effort: 'low' })
   assert.equal((await rpc('settings.configure', { revision: disabled.revision, answers: disabled.answers })).result.ok, true)
+})
+
+test('broker: wizard asks for a model in review and YOLO and saves defaults for the orchestrator', async (t) => {
+  const { rpc, file } = broker(t)
+  fs.writeFileSync(file, '{"handback":{"enabled":false}}')
+  const review = (await rpc('settings.pending')).result
+  assert.deepEqual(review.steps.map((s: any) => s.key), ['method', 'model'])
+  assert.deepEqual(review.answers.autoMode, { method: 'review', model: 'sonnet', effort: 'low' })
+  const yolo = (await rpc('settings.pending', { answers: { autoMode: { method: 'yolo', model: 'fable' } } })).result
+  assert.deepEqual(yolo.steps.map((s: any) => s.key), ['method', 'model'])
+  assert.deepEqual(yolo.answers.autoMode, { method: 'yolo', model: 'fable', effort: 'low' })
+  const orchestrator = (await rpc('settings.pending', { answers: { autoMode: { ...yolo.answers.autoMode, method: 'orchestrator' } } })).result
+  assert.deepEqual(orchestrator.steps.map((s: any) => s.key), ['method'])
+  assert.deepEqual(orchestrator.answers.autoMode, { method: 'orchestrator', model: 'sonnet', effort: 'low' })
+  assert.equal((await rpc('settings.configure', { revision: orchestrator.revision, answers: orchestrator.answers })).result.ok, true)
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).autoMode, orchestrator.answers.autoMode)
 })
 
 test('broker: hello, settings and model toggles edit config.json', async (t) => {
@@ -209,7 +225,7 @@ test('broker: hello, settings and model toggles edit config.json', async (t) => 
   const model = items.find((i: any) => i.key === 'handback.model')
   assert.deepEqual(model.visibleWhen, { key: 'handback.enabled', equals: true })
   assert.ok(model.options.some((o: any) => o.value === 'sonnet'))
-  assert.ok(items.some((i: any) => i.key === 'handback.effort'))
+  assert.equal(items.find((i: any) => i.key === 'handback.effort').slider, true)
   const status = items.find((i: any) => i.key === 'handback.enabled')
   assert.deepEqual([status.group, status.label, status.states], ['Official handback', 'Status', ['Disabled', 'Enabled']])
   assert.deepEqual(items.filter((i: any) => i.group === 'Codex').map((i: any) => i.label), ['Status', 'Location'])
@@ -232,6 +248,49 @@ test('broker: hello, settings and model toggles edit config.json', async (t) => 
   assert.deepEqual(saved.providers, { codex: { disabled: ['gpt-a'] }, opencode: { enabled: true, models: ['go/a'] } })
   assert.equal((await rpc('config.get')).result.revision, rev)
   assert.equal((await rpc('models.set', { provider: 'nope', model: 'x', enabled: true })).error.code, 'unknown_provider')
+})
+
+test('broker: Auto mode settings expose conditional items and a review effort slider', async (t) => {
+  const { rpc, file } = broker(t)
+  const settings = (await rpc('settings.get')).result
+  const section = settings.sections.find((s: any) => s.id === 'auto-mode')
+  assert.equal(section.title, 'Auto mode')
+  const [method, model, effort] = section.items
+  assert.deepEqual(section.items.map((i: any) => [i.key, i.value, i.default]), [
+    ['autoMode.method', 'review', 'review'], ['autoMode.model', 'sonnet', 'sonnet'], ['autoMode.effort', 'low', 'low'],
+  ])
+  const visibleWhen = { key: 'autoMode.method', in: ['review', 'yolo'] }
+  assert.deepEqual(model.visibleWhen, visibleWhen)
+  assert.deepEqual(effort.visibleWhen, visibleWhen)
+  assert.equal(method.visibleWhen, undefined)
+  assert.equal(model.slider, undefined)
+  assert.equal(effort.slider, true)
+  assert.deepEqual(effort.options.map((o: any) => o.value), ['low', 'medium', 'high', 'xhigh', 'max'])
+
+  let rev = (await rpc('settings.set', { key: 'autoMode.method', value: 'yolo', revision: settings.revision })).result.revision
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).autoMode, { method: 'yolo', model: 'sonnet', effort: 'low' })
+  rev = (await rpc('settings.set', { key: 'autoMode.effort', value: 'high', revision: rev })).result.revision
+  assert.equal((await rpc('settings.set', { key: 'autoMode.method', value: 'orchestrator', revision: rev })).result.ok, true)
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).autoMode, { method: 'orchestrator', model: 'sonnet', effort: 'high' })
+})
+
+test('broker: Auto mode settings preserve model-default review effort', async (t) => {
+  const { rpc, file } = broker(t)
+  const original = JSON.stringify({ autoMode: { method: 'review', effort: null } })
+  fs.writeFileSync(file, original)
+
+  const settings = (await rpc('settings.get')).result
+  const section = settings.sections.find((s: any) => s.id === 'auto-mode')
+  const effort = section.items.find((i: any) => i.key === 'autoMode.effort')
+  assert.equal(effort.value, null)
+  assert.equal(effort.default, 'low')
+  assert.equal(fs.readFileSync(file, 'utf8'), original)
+
+  const { result } = await rpc('settings.set', { key: 'autoMode.method', value: 'yolo', revision: settings.revision })
+  assert.equal(result.ok, true)
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).autoMode.effort, null)
+  assert.equal((await rpc('settings.set', { key: effort.key, value: 'high', revision: result.revision })).result.ok, true)
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).autoMode.effort, 'high')
 })
 
 test('broker: asks the helper, keeps it up, and reports a slow listing when it lands', async (t) => {

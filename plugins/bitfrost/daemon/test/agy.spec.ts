@@ -15,7 +15,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { AgyProvider, agyEndReason, agyProvider, authMethodOf, authRefusal, bridgeCurrent, bridgeDir, bridgeLoaded, foldModels, installBridge, resolveAgy, uninstallBridge } from '../providers/agy.ts'
+import { AgyProvider, agyEndReason, agyProvider, bridgeCurrent, bridgeDir, bridgeLoaded, foldModels, installBridge, resolveAgy, uninstallBridge } from '../providers/agy.ts'
 import { Session } from '../session.ts'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -35,7 +35,7 @@ async function until(desc: string, ready: () => boolean) {
 
 type Run = { provider: AgyProvider; dir: string; cwd: string; home: string; log: () => any[]; stop: () => Promise<void>; logs: string[] }
 
-async function fake(t: any, scenario: any, { bridge = true, loaded, authWaitMs }: { bridge?: boolean; loaded?: boolean; authWaitMs?: number } = {}): Promise<Run> {
+async function fake(t: any, scenario: any, { bridge = true, loaded }: { bridge?: boolean; loaded?: boolean } = {}): Promise<Run> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bfagy-'))
   const home = path.join(dir, 'home')
   const cwd = path.join(dir, 'work')
@@ -50,7 +50,10 @@ async function fake(t: any, scenario: any, { bridge = true, loaded, authWaitMs }
   process.env.BITFROST_AGY_PLUGIN_DIR = pluginDir
   const socket = path.join(dir, 'bridge.sock')
   const logs: string[] = []
-  const provider = new AgyProvider({ bin: process.execPath, args: [FAKE], log: (m) => logs.push(m), runDir: path.join(dir, 'run'), socket, bridgeLoaded: async () => loaded ?? bridge, authWaitMs })
+  const oldLogs = path.join(dir, 'run', 'agy-auth')
+  fs.mkdirSync(oldLogs, { recursive: true })
+  fs.writeFileSync(path.join(oldLogs, 'old.log'), 'old sign-in log')
+  const provider = new AgyProvider({ bin: process.execPath, args: [FAKE], log: (m) => logs.push(m), runDir: path.join(dir, 'run'), socket, bridgeLoaded: async () => loaded ?? bridge })
   const server = http.createServer((req, res) => {
     let body = ''
     req.on('data', (c) => (body += c))
@@ -73,9 +76,9 @@ async function fake(t: any, scenario: any, { bridge = true, loaded, authWaitMs }
   return { provider, dir, cwd, home, log, stop, logs }
 }
 
-async function spawn(run: Run, { effort = 'low', canAskUser = true, prompt = 'Do the task.', developerInstructions }: { effort?: string; canAskUser?: boolean; prompt?: string; developerInstructions?: string } = {}): Promise<Session> {
+async function spawn(run: Run, { effort = 'low', canAskUser = true, yolo = false, autoReview = false, prompt = 'Do the task.', developerInstructions }: { effort?: string; canAskUser?: boolean; yolo?: boolean; autoReview?: boolean; prompt?: string; developerInstructions?: string } = {}): Promise<Session> {
   const session = new Session({ id: '', harness: 'agy', agent: 'test', model: MODEL, cwd: run.cwd, state: 'idle' })
-  await run.provider.spawnSession(session, { model: MODEL, effort, cwd: run.cwd, prompt, canAskUser, developerInstructions })
+  await run.provider.spawnSession(session, { model: MODEL, effort, cwd: run.cwd, prompt, canAskUser, yolo, autoReview, developerInstructions })
   return session
 }
 
@@ -112,105 +115,64 @@ test('effort variants fold into one model, with each maker named and the list ke
 
 test('a listing that fails asks the user to sign in', async (t) => {
   const run = await fake(t, { modelsError: 'Please sign in to view available models. Launch the CLI without arguments to sign in.' })
-  await assert.rejects(run.provider.listModels(), /not signed in\. Sign Antigravity in with an API key or a business account/)
+  await assert.rejects(run.provider.listModels(), /not signed in\. Open Antigravity and sign in/)
   assert.deepStrictEqual(foldModels('Fetching available models...\n').models, [])
 })
 
-test('the sign-in method comes from the log lines, and only known API key and business sign-ins run', () => {
-  const line = (method: string) => `I1016 13:35:22.977622       1 server_oauth.go:204] applyAuthResult: email=test@example.com, authMethod=${method}, quotaProject=`
-  assert.strictEqual(authMethodOf(line('Consumer')), 'consumer')
-  assert.strictEqual(authMethodOf(line('gemini_api_key')), 'gemini_api_key')
-  assert.strictEqual(authMethodOf(line('business_licensed_enterprise')), 'business_licensed_enterprise')
-  assert.strictEqual(authMethodOf(line('')), '')
-  assert.strictEqual(authMethodOf('I1016 13:35:22.977622       1 server_oauth.go:204] applyAuthResult: email=test@example.com, authMethod=cons'), null)
-  assert.strictEqual(authMethodOf('the log never said'), null)
-  assert.match(authRefusal('consumer')!, /personal Google account/)
-  assert.match(authRefusal('personal_workspace')!, /personal Google account/)
-  assert.match(authRefusal('')!, /couldn't tell how Antigravity is signed in/)
-  assert.match(authRefusal(null)!, /couldn't tell how Antigravity is signed in/)
-  assert.strictEqual(authRefusal('gemini_api_key'), null)
-  assert.strictEqual(authRefusal('business_licensed_enterprise'), null)
-  for (const method of ['google_one', 'free_tier', 'individual', 'gca_free']) assert.match(authRefusal(method)!, /doesn't recognize/, method)
-  // A later refused sign-in wins over an earlier good one.
-  assert.strictEqual(authMethodOf(`${line('gemini_api_key')}\n${line('consumer')}\n`), 'consumer')
-  assert.strictEqual(authMethodOf(`${line('consumer')}\n${line('gemini_api_key')}\n`), 'consumer')
-})
-
-test('a personal Google account is refused before any prompt is sent', async (t) => {
-  const run = await fake(t, { authMethod: 'consumer', authDelayMs: 100, turns: [{ steps: [{ text: 'Should not run.' }] }] })
+test('Antigravity lists models and runs without collecting sign-in logs', async (t) => {
+  const run = await fake(t, { turns: [{ steps: [{ text: 'Done.' }] }] })
+  assert.ok((await run.provider.listModels()).some((model) => model.model === MODEL))
   const session = await spawn(run)
   await done(session)
   const end = find(session, 'turn_completed')
-  assert.deepStrictEqual([end.status, end.reason], ['failed', 'auth'])
-  assert.match(end.error, /personal Google account/)
-  assert.deepStrictEqual(run.log().filter((e) => e.input !== undefined), [])
-  const pid = spawned(run)[0].pid
-  await until('the process to be killed', () => {
-    try { process.kill(pid, 0); return false } catch { return true }
-  })
-  assert.deepStrictEqual(fs.readdirSync(path.join(run.dir, 'run', 'agy-auth')), [])
+  assert.deepStrictEqual([end.status, end.finalText], ['completed', 'Done.'])
+  assert.equal(spawned(run)[0].args.includes('--log-file'), false)
+  assert.equal(fs.existsSync(path.join(run.dir, 'run', 'agy-auth')), false)
 })
 
-test('a run that never says how it signed in is refused', async (t) => {
-  const run = await fake(t, { authMethod: null, turns: [{ steps: [{ text: 'Should not run.' }] }] }, { authWaitMs: 500 })
-  const session = await spawn(run)
-  await done(session)
-  const end = find(session, 'turn_completed')
-  assert.deepStrictEqual([end.status, end.reason], ['failed', 'auth'])
-  assert.match(end.error, /couldn't tell how Antigravity is signed in/)
-  assert.deepStrictEqual(run.log().filter((e) => e.input !== undefined), [])
-})
-
-test('api key and business sign-ins run as normal', async (t) => {
-  for (const authMethod of ['gemini_api_key', 'business_licensed_enterprise']) {
-    const run = await fake(t, { authMethod, turns: [{ steps: [{ text: 'Done.' }] }] })
-    const session = await spawn(run)
-    await done(session)
-    assert.deepStrictEqual([find(session, 'turn_completed').status, find(session, 'turn_completed').finalText], ['completed', 'Done.'])
+test('Antigravity reports classified errors after a denial', async (t) => {
+  const cases = [
+    [{ error: 'Credits exhausted' }, 'quota_exhausted'],
+    [{ error: 'Rate limited' }, 'rate_limited'],
+    [{ error: 'Please sign in again' }, 'auth'],
+    [{ exit: 2 }, 'crashed'],
+    [{ error: 'Unexpected failure' }, 'permission_denied'],
+  ] as const
+  for (const [ending, reason] of cases) {
+    await t.test(reason, async (t) => {
+      const run = await fake(t, { turns: [{ steps: [{ tool: 'schedule', args: {} }, ending] }] })
+      const session = await spawn(run)
+      await done(session)
+      const end = find(session, 'turn_completed')
+      assert.equal(end.reason, reason)
+      assert.match(end.error, /cannot use schedule/)
+      if (reason !== 'permission_denied') assert.ok(end.error.includes('error' in ending ? ending.error : 'exit 2'))
+    })
   }
 })
 
-test('a consumer sign-in blocks the model list and clears the cache', async (t) => {
-  const run = await fake(t, { authMethod: 'consumer' })
-  const cache = path.join(run.dir, 'run', 'agy-models.json')
-  fs.mkdirSync(path.dirname(cache), { recursive: true })
-  // Fresh, but from before the sign-in check, so it is fetched again.
-  fs.writeFileSync(cache, JSON.stringify({ at: Date.now(), models: [], variants: {} }))
-  await assert.rejects(run.provider.listModels(), (e: any) => e.blocked === true && /personal Google account/.test(e.message))
-  assert.ok(!fs.existsSync(cache))
-  assert.strictEqual(run.log().filter((e) => e.models).length, 1)
-})
-
-test('a failed listing on a personal sign-in still drops the cached models', async (t) => {
-  const run = await fake(t, { authMethod: 'consumer', modelsError: 'error: network unreachable' })
-  const cache = path.join(run.dir, 'run', 'agy-models.json')
-  fs.mkdirSync(path.dirname(cache), { recursive: true })
-  fs.writeFileSync(cache, JSON.stringify({ at: Date.now(), auth: 'gemini_api_key', models: [{ model: 'gemini-3.8-flash' }], variants: {} }))
-  await assert.rejects(run.provider.listModels(true), (e: any) => e.blocked === true && /personal Google account/.test(e.message))
-  assert.ok(!fs.existsSync(cache))
-  await assert.rejects(run.provider.listModels(), (e: any) => e.blocked === true)
-})
-
-test('the run log with the account email is removed once the run ends', async (t) => {
-  const run = await fake(t, { turns: [{ steps: [{ text: 'Done.' }] }] })
+test('Antigravity skips diffs for a FIFO and for oversized files', async (t) => {
+  const edit = (file: string, write?: [string, string]) => ({ tool: 'write_to_file', args: { TargetFile: file }, write })
+  const large = 'x'.repeat((1 << 20) + 1)
+  const run = await fake(t, { turns: [{ steps: [edit('fifo'), edit('large'), edit('grows', ['grows', large])] }] })
+  const fifo = spawnSync('mkfifo', [path.join(run.cwd, 'fifo')])
+  assert.equal(fifo.status, 0, String(fifo.stderr))
+  fs.writeFileSync(path.join(run.cwd, 'large'), large)
+  fs.writeFileSync(path.join(run.cwd, 'grows'), 'small')
   const session = await spawn(run)
   await done(session)
-  run.provider.disposeSession(session)
-  await until('the log to go', () => fs.readdirSync(path.join(run.dir, 'run', 'agy-auth')).length === 0)
+  assert.equal(find(session, 'turn_completed').status, 'completed')
+  assert.equal(all(session, 'file_change').length, 0)
+  assert.equal(all(session, 'tool_completed').length, 3)
 })
 
-test('a run that signs in again with a personal account is stopped before its next prompt', async (t) => {
-  const run = await fake(t, { reauth: 'consumer', turns: [{ steps: [{ text: 'First.' }] }, { steps: [{ text: 'Should not run.' }] }] })
+test('a signed-out run reports an authentication error', async (t) => {
+  const run = await fake(t, { startupError: 'error: Please sign in to continue.' })
   const session = await spawn(run)
   await done(session)
-  assert.strictEqual(find(session, 'turn_completed').status, 'completed')
-  await until('the second sign-in', () => run.log().some((e) => e.reauth))
-  await run.provider.sendInput(session, 'Next.')
-  await done(session, 2)
-  const end = all(session, 'turn_completed')[1]
+  const end = find(session, 'turn_completed')
   assert.deepStrictEqual([end.status, end.reason], ['failed', 'auth'])
-  assert.match(end.error, /personal Google account/)
-  assert.deepStrictEqual(run.log().filter((e) => e.input !== undefined).map((e) => e.input), ['Do the task.'])
+  assert.match(end.error, /Open Antigravity and sign in/)
 })
 
 test('a real run replays with approvals, a denial and its reason, diffs, and usage once per request', async (t) => {
@@ -267,7 +229,7 @@ test('a real run replays with approvals, a denial and its reason, diffs, and usa
   const args = spawned(run)[0].args
   assert.deepStrictEqual(args.slice(0, 8), ['-p=', '--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands', '--model', 'gemini-3.8-flash-low'])
   assert.ok(args.includes('--dangerously-skip-permissions'))
-  assert.strictEqual(spawned(run)[0].env.token, (run.provider as any).states.get(session.info.id).token)
+  assert.strictEqual(spawned(run)[0].env.token, (run.provider as any).states.get(session.info.id).proc.token)
   assert.strictEqual(session.nativeRef.conversationId, 'b4f239ef-7d82-4f89-b06e-a0eb354e0b70')
 
   // A second message runs on the same process.
@@ -290,8 +252,234 @@ test('allow_session lets the same command through for the rest of the task', asy
   run.provider.resolveApproval(session, third.approvalId, 'deny')
   await done(session)
   assert.deepStrictEqual(all(session, 'command_completed').map((c) => c.status), ['completed', 'completed', 'failed'])
-  assert.deepStrictEqual(hookOut(run, 'PreToolUse'), [{ decision: 'allow' }, { decision: 'allow' }, { decision: 'deny', reason: 'The user denied this.' }])
+  assert.deepStrictEqual(hookOut(run, 'PreToolUse'), [{ decision: 'allow' }, { decision: 'allow' }, { decision: 'deny', reason: 'The user denied permission.' }])
   assert.deepStrictEqual(all(session, 'approval_resolved').map((a) => a.decision), ['allow_session', 'deny'])
+})
+
+test('Antigravity settles deferred approvals across a stopped turn', async (t) => {
+  for (const decision of ['allow', 'allow_session', 'deny'] as const) {
+    await t.test(decision, async (t) => {
+      const call = { tool: 'run_command', args: { CommandLine: 'printf retry' }, endOnDeny: true }
+      const run = await fake(t, { turns: [{ steps: [call] }], resumed: [{ steps: [call, call, { text: 'Done.' }] }] })
+      const session = await spawn(run)
+      const first = await asked(session, 'approval_requested')
+      assert.equal(run.provider.resolveApproval(session, first.approvalId, 'defer', 'Wait for the lead.'), true)
+      await session.stop(run.provider, 'host', { preserveQueue: true })
+      assert.equal(find(session, 'approval_resolved').decision, 'deny')
+      assert.equal(find(session, 'turn_completed').status, 'interrupted')
+      assert.equal(run.provider.settleDeferred(session, first.approvalId, decision), true)
+      assert.equal(run.provider.settleDeferred(session, first.approvalId, decision), false)
+      await session.deliver(run.provider, 'Retry.', 'queue')
+      if (decision !== 'allow_session') {
+        const retry = await asked(session, 'approval_requested', 2)
+        assert.equal(all(session, 'command_completed').filter((e) => e.status === 'completed').length, decision === 'allow' ? 1 : 0)
+        run.provider.resolveApproval(session, retry.approvalId, 'deny', 'The lead blocked this.')
+      }
+      await done(session, 2)
+      const end = all(session, 'turn_completed').at(-1)
+      if (decision === 'allow_session') {
+        assert.equal(all(session, 'approval_requested').length, 1)
+        assert.equal(end.status, 'completed')
+      } else {
+        assert.deepEqual([end.status, end.reason, end.error], ['failed', 'permission_denied', 'The lead blocked this.'])
+      }
+    })
+  }
+})
+
+test('Antigravity discards an unused settled allow after its next turn', async (t) => {
+  const call = { tool: 'run_command', args: { CommandLine: 'printf retry' }, endOnDeny: true }
+  const run = await fake(t, { turns: [{ steps: [call] }, { steps: [{ text: 'Other work.' }] }, { steps: [call] }] })
+  const session = await spawn(run)
+  const first = await asked(session, 'approval_requested')
+  assert.equal(run.provider.resolveApproval(session, first.approvalId, 'defer'), true)
+  await done(session)
+  assert.equal(run.provider.settleDeferred(session, first.approvalId, 'allow'), true)
+  await session.deliver(run.provider, 'Do something else.', 'queue')
+  await done(session, 2)
+  await session.deliver(run.provider, 'Retry.', 'queue')
+  const second = await asked(session, 'approval_requested', 2)
+  run.provider.resolveApproval(session, second.approvalId, 'deny')
+  await done(session, 3)
+})
+
+test('Antigravity YOLO keeps hard denies and questions at the bridge', async (t) => {
+  const run = await fake(t, { turns: [{ steps: [
+    { tool: 'run_command', args: { CommandLine: 'printf yolo' } },
+    { tool: 'schedule', args: {} },
+    { tool: 'ask_question', args: { questions: [{ question: 'Which color?' }] } },
+    { text: 'Done.' },
+  ] }] })
+  const session = await spawn(run, { yolo: true })
+  const question = await asked(session, 'question_asked')
+  await run.provider.answerQuestion(session, question.questionId, { [question.questions[0].id]: ['Blue'] }, false)
+  await done(session)
+  assert.equal(session.nativeRef.yolo, true)
+  assert.equal(all(session, 'approval_requested').length, 0)
+  const [command, scheduled, answer] = hookOut(run, 'PreToolUse')
+  assert.equal(command.decision, 'allow')
+  assert.match(scheduled.reason, /scheduled outside BitFrost/)
+  assert.match(answer.reason, /Blue/)
+  assert.equal(find(session, 'turn_completed').status, 'completed')
+})
+
+const outsideCommand = { tool: 'run_command', args: { Cwd: '/elsewhere', CommandLine: 'touch note.txt' } }
+const localEdit = { tool: 'write_to_file', args: { TargetFile: 'note.txt' }, write: ['note.txt', 'hello'] }
+
+test('Review model mode delegates to Antigravity after local gates and questions', async (t) => {
+  const run = await fake(t, { toolPermission: 'always-proceed', turns: [{ steps: [
+    outsideCommand,
+    { tool: 'invoke_subagent', args: {} },
+    { tool: 'schedule', args: {} },
+    { tool: 'ask_permission', args: {} },
+    { tool: 'ask_question', args: { questions: [{ question: 'Which color?' }] } },
+    { tool: 'view_file', args: { AbsolutePath: 'note.txt' } },
+    localEdit,
+  ] }] })
+  const session = await spawn(run, { autoReview: true })
+  const question = await asked(session, 'question_asked')
+  await run.provider.answerQuestion(session, question.questionId, { [question.questions[0].id]: ['Blue'] }, false)
+  await done(session)
+  assert.equal(run.provider.capabilities.autoReview, true)
+  assert.equal(session.nativeRef.autoReview, true)
+  const { args } = spawned(run)[0]
+  assert.ok(!args.includes('--dangerously-skip-permissions') && !args.includes('--mode'))
+  assert.deepEqual(run.log().find((e) => e.hook === 'PreToolUse'), { hook: 'PreToolUse', code: 0, out: '', err: '' })
+  const [, nested, scheduled, permission, answer, read, edit] = hookOut(run, 'PreToolUse')
+  assert.match(nested.reason, /nested subagents/)
+  assert.match(scheduled.reason, /scheduled outside BitFrost/)
+  assert.match(permission.reason, /asks the user itself/)
+  assert.match(answer.reason, /Blue/)
+  assert.deepEqual([read.decision, edit.decision], ['allow', 'allow'])
+  assert.equal(fs.readFileSync(path.join(run.cwd, 'note.txt'), 'utf8'), 'hello')
+  assert.equal(all(session, 'approval_requested').length, 0)
+  assert.equal(find(session, 'turn_completed').status, 'completed')
+})
+
+test('Review model mode reports headless refusals and preserves classified errors', async (t) => {
+  const run = await fake(t, { turns: [
+    { steps: [{ text: 'I will try.' }, outsideCommand] },
+    { steps: [outsideCommand, { text: 'I can continue.' }] },
+    { steps: [{ text: 'No new refusal.' }] },
+    { steps: [outsideCommand, { error: 'Quota exhausted' }] },
+  ] })
+  const session = await spawn(run, { autoReview: true })
+  await done(session)
+  const refusal = "Antigravity's permission settings refused: RunCommand touch note.txt"
+  const first = find(session, 'turn_completed')
+  assert.deepEqual([first.status, first.reason, first.error], ['failed', 'permission_denied', refusal])
+  await session.deliver(run.provider, 'Continue.')
+  await done(session, 2)
+  assert.equal(all(session, 'turn_completed')[1].status, 'completed')
+  await session.deliver(run.provider, 'Continue again.')
+  await done(session, 3)
+  assert.equal(all(session, 'turn_completed')[2].status, 'completed')
+  await session.deliver(run.provider, 'Try once more.')
+  await done(session, 4)
+  const last = all(session, 'turn_completed')[3]
+  assert.deepEqual([last.status, last.reason, last.error], ['failed', 'quota_exhausted', `Quota exhausted\n${refusal}`])
+  assert.equal(all(session, 'approval_requested').length, 0)
+})
+
+test('review refuses after buffered text and recovers before a later allowed pass', async (t) => {
+  const run = await fake(t, { turns: [
+    { steps: [{ ...outsideCommand, bufferedText: 'I will try.', doneOnDeny: true }] },
+    { steps: [outsideCommand, { text: 'I recovered.' }, { ...outsideCommand, allow: true }] },
+    { steps: [{ resetDenied: true }, { ...outsideCommand, refusal: 'x'.repeat(300) }] },
+  ] })
+  const session = await spawn(run, { autoReview: true })
+  await done(session)
+  assert.equal(find(session, 'turn_completed').reason, 'permission_denied')
+  await session.deliver(run.provider, 'Continue.')
+  await done(session, 2)
+  assert.equal(all(session, 'turn_completed')[1].status, 'completed')
+  await session.deliver(run.provider, 'Try again.')
+  await done(session, 3)
+  assert.equal(all(session, 'turn_completed')[2].error, "Antigravity's permission settings refused: " + 'x'.repeat(200))
+})
+
+test('a review refusal in the SIGINT result leaves the turn interrupted', async (t) => {
+  const run = await fake(t, { turns: [{ steps: [outsideCommand, { text: 'I recovered.' }, { block: true }] }] })
+  const session = await spawn(run, { autoReview: true })
+  await asked(session, 'text')
+  await session.stop(run.provider, 'host')
+  const end = find(session, 'turn_completed')
+  assert.deepEqual([end.status, end.reason], ['interrupted', 'interrupted'])
+  assert.ok(run.log().some((e) => e.signal === 'SIGINT'))
+})
+
+test('review allows read-only commands and task status or list at the bridge', async (t) => {
+  const run = await fake(t, { turns: [{ steps: [
+    { tool: 'run_command', args: { CommandLine: 'ls -la' } },
+    ...['status', 'list'].map((Action) => ({ tool: 'manage_task', args: { Action } })),
+  ] }] })
+  const session = await spawn(run, { autoReview: true })
+  await done(session)
+  assert.deepEqual(hookOut(run, 'PreToolUse'), Array(3).fill({ decision: 'allow' }))
+  assert.equal(find(session, 'turn_completed').status, 'completed')
+})
+
+test('review emits a diff only for a passed edit that changed the file', async (t) => {
+  const edit = { tool: 'write_to_file', args: { TargetFile: '../note.txt' }, write: ['../note.txt', 'new\n'], omitToolError: true }
+  const newFile = { ...edit, args: { TargetFile: '../new.txt' }, write: ['../new.txt', 'new\n'] }
+  const run = await fake(t, { turns: [
+    { steps: [{ ...edit, allow: true }] },
+    { steps: [edit, newFile] },
+  ] })
+  fs.writeFileSync(path.join(run.dir, 'note.txt'), 'old\n')
+  const session = await spawn(run, { autoReview: true })
+  await done(session)
+  assert.match(find(session, 'file_change').changes[0].diff, /-old\n\+new/)
+  await session.deliver(run.provider, 'Try again.')
+  await done(session, 2)
+  assert.equal(all(session, 'file_change').length, 1)
+  assert.equal(all(session, 'tool_completed').length, 2)
+  assert.equal(all(session, 'turn_completed')[1].reason, 'permission_denied')
+  assert.ok(!fs.existsSync(path.join(run.dir, 'new.txt')))
+})
+
+test('setAutoMode saves before attach and leaves a YOLO ref alone', async (t) => {
+  const run = await fake(t, {})
+  const session = new Session({ id: '', harness: 'agy', agent: 'test', model: MODEL, cwd: run.cwd, state: 'idle' })
+  session.setNativeRef({ conversationId: 'saved', yolo: true })
+  run.provider.setAutoMode(session)
+  assert.deepEqual(session.nativeRef, { conversationId: 'saved', yolo: true })
+  session.setNativeRef({ conversationId: 'saved', yolo: false })
+  run.provider.setAutoMode(session)
+  assert.deepEqual(session.nativeRef, { conversationId: 'saved', yolo: false, autoReview: true })
+})
+
+test('a retired process cannot pass a tool call during a review turn', async (t) => {
+  const run = await fake(t, { turns: [{ steps: [{ block: true }] }], resumed: [{ steps: [{ text: 'Ready.' }, { block: true }] }] })
+  const session = await spawn(run)
+  await until('the prompt', () => run.log().some((e) => e.input))
+  await session.stop(run.provider, 'host')
+  run.provider.setAutoMode(session)
+  await session.deliver(run.provider, 'Start review.')
+  await asked(session, 'text')
+  const [first, next] = spawned(run)
+  const hook = { hook: 'PreToolUse', input: { toolCall: { name: outsideCommand.tool, args: outsideCommand.args } } }
+  assert.notEqual(first.env.token, next.env.token)
+  assert.equal((await run.provider.bridge(first.env.token, hook))?.decision, 'deny')
+  assert.equal((await run.provider.bridge(next.env.token, hook))?.decision, 'pass')
+})
+
+test('switching to Review model mode applies on the next run', async (t) => {
+  const run = await fake(t, { toolPermission: 'always-proceed', turns: [{ steps: [outsideCommand, { text: 'Done.' }] }], resumed: [{ steps: [outsideCommand] }] })
+  const session = await spawn(run)
+  const approval = await asked(session, 'approval_requested')
+  run.provider.setAutoMode(session)
+  assert.equal(session.nativeRef.autoReview, true)
+  run.provider.resolveApproval(session, approval.approvalId, 'allow')
+  await done(session)
+  await session.deliver(run.provider, 'Try again.')
+  await done(session, 2)
+  const [first, next] = spawned(run)
+  assert.ok(first.args.includes('--dangerously-skip-permissions'))
+  assert.ok(!next.args.includes('--dangerously-skip-permissions') && !next.args.includes('--mode'))
+  assert.ok(next.args.includes('--conversation'))
+  assert.deepEqual(hookOut(run, 'PreToolUse'), [{ decision: 'allow' }, null])
+  assert.equal(all(session, 'approval_requested').length, 1)
 })
 
 test('subagent and scheduling tools are refused, reads and edits in the folder pass, and the rest is asked', async (t) => {
@@ -325,6 +513,205 @@ test('subagent and scheduling tools are refused, reads and edits in the folder p
   assert.strictEqual(all(session, 'approval_requested').length, 2)
   const change = find(session, 'file_change')
   assert.deepStrictEqual([change.changes[0].path, change.changes[0].kind], [path.join(run.cwd, 'new.txt'), 'add'])
+})
+
+test('read_file maps to Read and preserves the output summary', async (t) => {
+  const summary = '3 lines, 17 bytes'
+  const run = await fake(t, { turns: [{ steps: [
+    { tool: 'read_file', args: { Path: 'notes.txt' }, output: summary },
+  ] }] })
+  const session = await spawn(run)
+  await done(session)
+  assert.deepEqual(hookOut(run, 'PreToolUse'), [{ decision: 'allow' }])
+  const read = find(session, 'tool_completed')
+  assert.deepEqual([read.name, read.input, read.ok, read.output], ['Read', { file_path: path.join(run.cwd, 'notes.txt') }, true, summary])
+})
+
+test('edit_file uses hook arguments for Edit and records the actual diff', async (t) => {
+  const run = await fake(t, { turns: [{ steps: [
+    { tool: 'edit_file', args: { Path: 'notes.txt', Replacement: 'BETA', Target: 'beta' }, write: ['notes.txt', 'alpha\nBETA\ngamma\n'] },
+  ] }] })
+  const file = path.join(run.cwd, 'notes.txt')
+  fs.writeFileSync(file, 'alpha\nbeta\ngamma\n')
+  const session = await spawn(run)
+  await done(session)
+  assert.deepEqual(hookOut(run, 'PreToolUse'), [{ decision: 'allow' }])
+  assert.equal(all(session, 'approval_requested').length, 0)
+  const edit = find(session, 'tool_completed')
+  assert.deepEqual([edit.name, edit.input, edit.ok], ['Edit', { file_path: file, old_string: 'beta', new_string: 'BETA' }, true])
+  const change = find(session, 'file_change')
+  assert.equal(change.itemId, edit.itemId)
+  assert.deepEqual(change.changes, [{ path: file, kind: 'update', movePath: null, diff: '@@ -1,3 +1,3 @@\n alpha\n-beta\n+BETA\n gamma' }])
+  assert.deepEqual(session.events.filter((e) => 'itemId' in e && e.itemId === edit.itemId).map((e) => e.type), [
+    'tool_started', 'file_change', 'tool_completed',
+  ])
+})
+
+test('edit_file with only stream parameters falls back to the runtime name', async (t) => {
+  const run = await fake(t, { turns: [{ steps: [
+    { tool: 'edit_file', args: { Path: 'notes.txt' }, skipToolHook: true },
+  ] }] })
+  const session = await spawn(run)
+  await done(session)
+  assert.deepEqual(hookOut(run, 'PreToolUse'), [])
+  assert.equal(all(session, 'file_change').length, 0)
+  const file = path.join(run.cwd, 'notes.txt')
+  for (const type of ['tool_started', 'tool_completed']) {
+    const event = find(session, type)
+    assert.equal(event.name, 'edit_file')
+    assert.deepEqual(event.input, { file_path: file, Path: file })
+  }
+  assert.equal(find(session, 'turn_completed').status, 'completed')
+})
+
+test('successive edit_file calls to the same file record separate diffs', async (t) => {
+  const first = 'ALPHA\nbeta\n'
+  const last = 'ALPHA\nBETA\n'
+  const run = await fake(t, { turns: [{ steps: [
+    { tool: 'edit_file', args: { Path: 'notes.txt', Replacement: 'ALPHA', Target: 'alpha' }, write: ['notes.txt', first] },
+    { tool: 'edit_file', args: { Path: 'alias.txt', Replacement: 'BETA', Target: 'beta' }, write: ['alias.txt', last] },
+  ] }] })
+  const file = path.join(run.cwd, 'notes.txt')
+  const alias = path.join(run.cwd, 'alias.txt')
+  fs.writeFileSync(file, 'alpha\nbeta\n')
+  fs.symlinkSync(file, alias)
+  const release = Promise.withResolvers<void>()
+  let secondGate = false
+  let reads = 0
+  let cwdReads = 0
+  const open = fs.promises.open
+  const realpath = fs.promises.realpath
+  t.mock.method(fs.promises, 'open', async (...args: Parameters<typeof open>) => {
+    if (args[0] === file && ++reads === 2) await release.promise
+    return open(...args)
+  })
+  t.mock.method(fs.promises, 'realpath', async (filePath: Parameters<typeof realpath>[0]) => {
+    if (filePath === run.cwd) cwdReads++
+    if (filePath === alias) secondGate = true
+    return realpath(filePath)
+  })
+  const session = await spawn(run)
+  try {
+    await until('the second edit gate during the first snapshot', () => reads === 2 && secondGate)
+    await sleep(50)
+    assert.equal(fs.readFileSync(file, 'utf8'), first)
+  } finally {
+    release.resolve()
+  }
+  await done(session)
+  assert.equal(cwdReads, 1)
+  assert.equal(fs.readFileSync(file, 'utf8'), last)
+  assert.deepEqual(all(session, 'file_change').map((e) => e.changes[0].diff), [
+    '@@ -1,2 +1,2 @@\n-alpha\n+ALPHA\n beta',
+    '@@ -1,2 +1,2 @@\n ALPHA\n-beta\n+BETA',
+  ])
+})
+
+test('edit_file outside the task folder asks for approval', async (t) => {
+  const run = await fake(t, { turns: [{ steps: [
+    { tool: 'edit_file', args: { Path: '../notes.txt', Replacement: '$& BETA', Target: 'beta' }, write: ['../notes.txt', '$& BETA\nbeta\n'] },
+  ] }] })
+  const file = path.join(run.dir, 'notes.txt')
+  fs.writeFileSync(file, 'beta\nbeta\n')
+  const session = await spawn(run)
+  const approval = await asked(session, 'approval_requested')
+  assert.deepEqual([approval.kind, approval.title, approval.tool, approval.input], [
+    'file_change', `edit ${file}`, 'Edit', { file_path: file, old_string: 'beta', new_string: '$& BETA' },
+  ])
+  assert.equal(approval.detail, `@@ -1,2 +1,2 @@\n-beta\n+$& BETA\n beta\nIn ${run.cwd}`)
+  run.provider.resolveApproval(session, approval.approvalId, 'deny', 'Stay in the folder.')
+  await done(session)
+  assert.deepEqual(hookOut(run, 'PreToolUse'), [{ decision: 'deny', reason: 'Stay in the folder.' }])
+  assert.equal(fs.readFileSync(file, 'utf8'), 'beta\nbeta\n')
+  assert.equal(all(session, 'file_change').length, 0)
+})
+
+test('edit_file approval has no preview when the file is missing', async (t) => {
+  const run = await fake(t, { turns: [{ steps: [
+    { tool: 'edit_file', args: { Path: '../missing.txt', Replacement: 'BETA', Target: 'beta' } },
+  ] }] })
+  const session = await spawn(run)
+  const approval = await asked(session, 'approval_requested')
+  assert.equal(approval.detail, `In ${run.cwd}`)
+  run.provider.resolveApproval(session, approval.approvalId, 'deny')
+  await done(session)
+})
+
+test('run_command gives the Bash row its description from the hook', async (t) => {
+  const description = 'List files in current folder'
+  const output = 'Command exited with code 0.\n\nCommand output:\ntotal 4\r\n...'
+  const run = await fake(t, { turns: [{ steps: [
+    { tool: 'run_command', args: { CommandLine: 'ls -la', WaitMsBeforeAsync: 5000, toolSummary: description }, shown: { CommandLine: 'ls -la' }, output, doneOnly: true },
+  ] }] })
+  const session = await spawn(run)
+  await done(session)
+  const started = find(session, 'command_started')
+  const completed = find(session, 'command_completed')
+  assert.deepEqual([started.command, started.summary], ['ls -la', description])
+  assert.deepEqual([completed.command, completed.summary, completed.output, completed.status], ['ls -la', description, output, 'completed'])
+})
+
+test('search_web maps to WebSearch', async (t) => {
+  const query = 'Arch Linux release date'
+  const run = await fake(t, { turns: [{ steps: [{ tool: 'search_web', args: { query } }] }] })
+  const session = await spawn(run)
+  const approval = await asked(session, 'approval_requested')
+  assert.deepEqual([approval.tool, approval.input], ['WebSearch', { query }])
+  run.provider.resolveApproval(session, approval.approvalId, 'allow')
+  await done(session)
+  const search = find(session, 'tool_completed')
+  assert.deepEqual([search.name, search.input, search.ok], ['WebSearch', { query }, true])
+})
+
+test('the runtime write_file name allows local writes and records actual changes', async (t) => {
+  const run = await fake(t, { turns: [{ steps: [
+    { tool: 'write_file', args: { Path: 'new.txt', Content: 'hello\n' }, write: ['new.txt', 'hello\n'] },
+    { tool: 'write_file', args: { Path: 'new.txt', Content: 'hello\n' } },
+  ] }] })
+  const session = await spawn(run)
+  await done(session)
+  assert.deepEqual(hookOut(run, 'PreToolUse'), [{ decision: 'allow' }, { decision: 'allow' }])
+  assert.equal(all(session, 'approval_requested').length, 0)
+  const file = path.join(run.cwd, 'new.txt')
+  const changes = all(session, 'file_change')
+  assert.equal(changes.length, 1)
+  assert.equal(changes[0].changes[0].path, file)
+  assert.equal(changes[0].changes[0].kind, 'add')
+  assert.match(changes[0].changes[0].diff, /^\+hello$/m)
+  const completed = find(session, 'tool_completed')
+  assert.deepEqual([completed.name, completed.input, completed.ok], ['Write', { file_path: file, content: 'hello\n' }, true])
+})
+
+test('write_file outside the task folder asks for approval', async (t) => {
+  const run = await fake(t, { turns: [{ steps: [
+    { tool: 'write_file', args: { Path: '../note.txt', Content: 'hello\n' }, write: ['../note.txt', 'hello\n'] },
+  ] }] })
+  const session = await spawn(run)
+  const approval = await asked(session, 'approval_requested')
+  const file = path.join(run.dir, 'note.txt')
+  assert.deepEqual([approval.kind, approval.title, approval.tool, approval.input], [
+    'file_change', `create ${file}`, 'Write', { file_path: file, content: 'hello\n' },
+  ])
+  assert.match(approval.detail, /\+hello/)
+  assert.equal(fs.existsSync(file), false)
+  run.provider.resolveApproval(session, approval.approvalId, 'deny', 'Stay in the folder.')
+  await done(session)
+  assert.deepEqual(hookOut(run, 'PreToolUse'), [{ decision: 'deny', reason: 'Stay in the folder.' }])
+  assert.equal(fs.existsSync(file), false)
+  assert.equal(all(session, 'file_change').length, 0)
+})
+
+test('review passes an outside write_file to Antigravity', async (t) => {
+  const run = await fake(t, { turns: [{ steps: [
+    { tool: 'write_file', args: { Path: '../note.txt', Content: 'hello\n' }, write: ['../note.txt', 'hello\n'], allow: true },
+  ] }] })
+  const session = await spawn(run, { autoReview: true })
+  await done(session)
+  assert.deepEqual(hookOut(run, 'PreToolUse'), [null])
+  assert.equal(all(session, 'approval_requested').length, 0)
+  const change = find(session, 'file_change').changes[0]
+  assert.equal(change.path, path.join(run.dir, 'note.txt'))
+  assert.match(change.diff, /\+hello/)
 })
 
 test('dangling links, git, and a command grant in another folder are all asked about', async (t) => {
@@ -439,7 +826,7 @@ test('an interrupt ends the turn and the next message resumes the conversation i
 test('an app that ignores the interrupt is killed', async (t) => {
   const run = await fake(t, { ignoreInt: true, turns: [{ steps: [{ block: true }] }] })
   const session = await spawn(run)
-  // Wait for the prompt, which goes in only after the sign-in check.
+  // Wait for the prompt.
   await until('the prompt', () => run.log().some((e) => e.input !== undefined))
   assert.strictEqual(await session.stop(run.provider, 'host', { graceMs: 200 }), 'forced')
   assert.strictEqual(find(session, 'turn_completed').reason, 'interrupted')
@@ -464,15 +851,18 @@ test('a hook naming a different model is refused and stops the turn', async (t) 
   assert.strictEqual(all(session, 'approval_requested').length, 0)
 })
 
-test('attach reopens a saved conversation after a helper restart', async (t) => {
-  const run = await fake(t, { resumed: [{ steps: [{ text: 'Still here.' }] }] })
+test('attach restores Review model mode with the saved conversation after a helper restart', async (t) => {
+  const run = await fake(t, { toolPermission: 'always-proceed', resumed: [{ steps: [outsideCommand, { text: 'Still here.' }] }] })
   const session = new Session({ id: 'agy_saved', harness: 'agy', agent: 'test', model: MODEL, effort: 'low', cwd: run.cwd, state: 'detached' })
-  session.nativeRef = { conversationId: 'conv-saved', model: 'gemini-3.8-flash-low', canAsk: true }
+  session.nativeRef = { conversationId: 'conv-saved', model: 'gemini-3.8-flash-low', canAsk: true, autoReview: true }
   await session.attach(run.provider)
   await session.deliver(run.provider, 'Are you there?')
   await done(session)
   assert.strictEqual(find(session, 'turn_completed').finalText, 'Still here.')
   const args = spawned(run)[0].args
+  assert.ok(!args.includes('--dangerously-skip-permissions') && !args.includes('--mode'))
+  assert.deepEqual(hookOut(run, 'PreToolUse'), [null])
+  assert.equal(all(session, 'approval_requested').length, 0)
   assert.deepStrictEqual([args[args.indexOf('--model') + 1], ...args.slice(-2)], ['gemini-3.8-flash-low', '--conversation', 'conv-saved'])
   await assert.rejects(run.provider.attach!(new Session({ id: 'x', harness: 'agy', agent: 't', model: MODEL, cwd: run.cwd, state: 'detached' }), {}), /no conversation id/)
 })
@@ -535,6 +925,26 @@ test('without the bridge plugin Antigravity keeps its permission prompts and say
   assert.ok(run.logs.some((m) => /bridge plugin is not loaded/.test(m)))
 })
 
+test('review mode without the bridge reports a configuration error', async (t) => {
+  const run = await fake(t, {}, { bridge: false })
+  const session = await spawn(run, { autoReview: true })
+  await done(session)
+  const end = find(session, 'turn_completed')
+  assert.deepEqual([end.status, end.reason], ['failed', 'error'])
+  assert.match(end.error, /needs the BitFrost bridge plugin/)
+  assert.equal(spawned(run).length, 0)
+})
+
+test('review mode kills a process whose bridge never verifies', async (t) => {
+  const run = await fake(t, { turns: [{ steps: [{ text: 'Thinking.' }, { block: true }] }] }, { bridge: false, loaded: true })
+  const session = await spawn(run, { autoReview: true })
+  await done(session)
+  const end = find(session, 'turn_completed')
+  assert.deepEqual([end.status, end.reason], ['failed', 'error'])
+  assert.match(end.error, /did not load the BitFrost bridge plugin/)
+  assert.throws(() => process.kill(spawned(run)[0].pid, 0))
+})
+
 test('a run whose hooks never call BitFrost is stopped before it can act', async (t) => {
   const run = await fake(t, { turns: [{ steps: [{ text: 'Thinking.' }, { wait: 500 }, { tool: 'run_command', args: { CommandLine: 'touch x' }, write: ['x', ''] }, { text: 'Done.' }] }] }, { bridge: false, loaded: true })
   const session = await spawn(run)
@@ -573,24 +983,33 @@ test('the hook has no opinion outside BitFrost runs and blocks tool calls BitFro
 test('the hook blocks a tool call that BitFrost answers without a decision', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bfagy-hook-'))
   const socket = path.join(dir, 'bridge.sock')
+  let reply = ''
   const server = http.createServer((req, res) => {
     req.resume()
-    req.on('end', () => { res.writeHead(200); res.end('') })
+    req.on('end', () => { res.writeHead(200); res.end(reply) })
   })
   await new Promise<void>((resolve) => server.listen(socket, resolve))
   try {
     const plugin = bridgeDir(dir)
     installBridge(plugin)
     const env = { PATH: process.env.PATH ?? '', BITFROST_AGY_TOKEN: 't', BITFROST_NODE: process.execPath, BITFROST_SOCKET: socket }
-    const hook = (event: string) => new Promise<{ code: number | null; err: string }>((resolve) => {
+    const hook = (event: string) => new Promise<{ code: number | null; out: string; err: string }>((resolve) => {
       const child = nodeSpawn('sh', ['-c', `'${plugin}/hook' ${event}`], { cwd: plugin, env })
+      let out = ''
       let err = ''
+      child.stdout.on('data', (d) => (out += d))
       child.stderr.on('data', (d) => (err += d))
-      child.on('close', (code) => resolve({ code, err }))
+      child.on('close', (code) => resolve({ code, out, err }))
       child.stdin.end('{"toolCall":{"name":"run_command","args":{}}}')
     })
-    assert.deepStrictEqual(await hook('PreToolUse'), { code: 2, err: 'BitFrost did not answer the tool call' })
-    assert.deepStrictEqual(await hook('PreInvocation'), { code: 0, err: '' })
+    assert.deepStrictEqual(await hook('PreToolUse'), { code: 2, out: '', err: 'BitFrost did not answer the tool call' })
+    assert.deepStrictEqual(await hook('PreInvocation'), { code: 0, out: '', err: '' })
+    for (const invalid of ['{}', '{"decision":"unknown"}']) {
+      reply = invalid
+      assert.deepStrictEqual(await hook('PreToolUse'), { code: 2, out: '', err: 'BitFrost did not authorize the tool call' })
+    }
+    reply = '{"decision":"pass"}'
+    assert.deepStrictEqual(await hook('PreToolUse'), { code: 0, out: '', err: '' })
   } finally {
     server.closeAllConnections()
     await new Promise((resolve) => server.close(resolve))

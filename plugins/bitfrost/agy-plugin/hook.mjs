@@ -5,8 +5,7 @@
 // Public License, version 3 only. It comes with no warranty. See LICENSE.
 
 // Sends one Antigravity hook call to the BitFrost helper and prints its answer.
-// A tool call the helper doesn't explicitly allow or deny is blocked (exit 2), never
-// allowed; other hooks fall back to no opinion.
+// A tool call needs an explicit allow, deny or pass. Other hooks fall back to no opinion.
 import http from 'node:http'
 
 const hook = process.argv[2] ?? ''
@@ -30,6 +29,7 @@ process.stdin.on('end', () => {
         if (hook === 'PreToolUse') {
           let reply
           try { reply = JSON.parse(body) } catch { return fail('BitFrost did not answer the tool call') }
+          if (reply?.decision === 'pass') return process.exit(0)
           if (!['allow', 'deny'].includes(reply?.decision)) return fail('BitFrost did not authorize the tool call')
         }
         if (body.trim()) process.stdout.write(body)

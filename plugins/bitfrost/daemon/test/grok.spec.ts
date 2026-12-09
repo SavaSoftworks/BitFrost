@@ -39,14 +39,14 @@ function fake(t: Json, turns?: Json[][], extra: Json = {}) {
   const scenario = { ...fixture('turn.json'), ...(turns ? { turns } : {}), ...extra }
   fs.writeFileSync(file, JSON.stringify(scenario))
   const messages: string[] = []
-  const provider = new GrokProvider({ bin: process.execPath, args: [path.join(HERE, 'fake-grok.mjs'), file], env: { BITFROST_GROK_LOG: log, BITFROST_GROK_CWD: dir } }, { log: (s) => messages.push(s), token })
+  const provider = new GrokProvider({ bin: process.execPath, args: [path.join(HERE, 'fake-grok.mjs'), file], env: { BITFROST_GROK_LOG: log, BITFROST_GROK_CWD: dir, BITFROST_GROK_SOCKET: path.join(dir, 'hook.sock') } }, { log: (s) => messages.push(s), token })
   t.after(() => {
     provider.dispose()
     setTimeout(() => fs.rmSync(dir, { recursive: true, force: true }), 100).unref()
   })
   const sent = (): Json[] => fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((s) => JSON.parse(s)) : []
   const session = new Session({ id: '', harness: 'grok', agent: 'test', model: 'grok-4.5', cwd: dir, state: 'running' })
-  const start = (canAskUser = true) => provider.spawnSession(session, { cwd: dir, model: 'grok-4.5', effort: 'low', prompt: 'A tiny test.', canAskUser })
+  const start = (canAskUser = true, yolo = false) => provider.spawnSession(session, { cwd: dir, model: 'grok-4.5', effort: 'low', prompt: 'A tiny test.', canAskUser, yolo })
   const hook = (toolName: string, toolInput: Json = {}, extra: Json = {}) => provider.bridge(token, { sessionId: 'grok_session', hookEventName: 'pre_tool_use', toolName, toolInput, cwd: dir, toolUseId: 'tool-1', ...extra })
   return { provider, session, start, hook, sent, dir, messages }
 }
@@ -114,6 +114,7 @@ test('the bridge allows reads and workspace writes and gates commands with exact
   assert.deepEqual(await other, { decision: 'deny', reason: 'Do not deploy this branch.' })
   assert.equal(r.provider.resolveApproval(r.session, id, 'allow'), false)
   const outside = r.hook('write', { file_path: '../outside.txt', content: 'no' })
+  await until(() => r.provider.pendingApprovals(r.session).length === 1)
   id = r.provider.pendingApprovals(r.session)[0]
   r.provider.resolveApproval(r.session, id, 'allow')
   assert.deepEqual(await outside, { decision: 'allow' })
@@ -153,6 +154,74 @@ test('native Grok questions use BitFrost question ids and return answers keyed b
   await until(() => !!last(r.session))
   assert.deepEqual(r.sent().find((m) => m.id === 0 && !m.method).result, { outcome: 'accepted', answers: { 'Which color do you choose?': ['Blue'] } })
   assert.equal(events(r.session, 'question_answered')[0].how, 'answered')
+})
+
+test('Grok settles bridge deferrals and reports a silent end after denial', async (t) => {
+  const call = (toolUseId: string, endOnDeny = true) => ({ hook: { toolUseId, toolName: 'run_terminal_command', toolInput: { command: 'printf retry' } }, endOnDeny })
+  for (const scenario of ['allow', 'allow_session', 'deny', 'unused allow'] as const) {
+    await t.test(scenario, async (t) => {
+      const unused = scenario === 'unused allow'
+      const decision = unused ? 'allow' : scenario
+      const r = fake(t, [[call('original'), { waitCancel: true }], unused ? [] : [call('first'), call('second')], [
+        call('followup', false), update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Finished another way.' } }),
+      ]])
+      const server = http.createServer(async (req, res) => {
+        let body = ''
+        for await (const chunk of req) body += chunk
+        res.end(JSON.stringify(await r.provider.bridge(token, JSON.parse(body))))
+      })
+      await new Promise<void>((resolve) => server.listen(path.join(r.dir, 'hook.sock'), resolve))
+      t.after(() => { server.closeAllConnections(); server.close() })
+      await r.start()
+      await until(() => r.provider.pendingApprovals(r.session).length === 1)
+      const [original] = r.provider.pendingApprovals(r.session)
+      assert.equal(r.provider.resolveApproval(r.session, original, 'defer', 'Wait for the lead.'), true)
+      await r.session.stop(r.provider, 'host', { preserveQueue: true })
+      assert.equal(last(r.session).status, 'interrupted')
+      assert.equal(events(r.session, 'approval_resolved')[0].decision, 'deny')
+      assert.equal(r.provider.settleDeferred(r.session, original, decision), true)
+      assert.equal(r.provider.settleDeferred(r.session, original, decision), false)
+      await r.session.deliver(r.provider, 'Retry.', 'queue')
+      if (!unused && decision !== 'allow_session') {
+        await until(() => r.provider.pendingApprovals(r.session).length === 1)
+        const asked = events(r.session, 'approval_requested').at(-1)
+        assert.equal(asked.itemId, decision === 'allow' ? 'second' : 'first')
+        r.provider.resolveApproval(r.session, asked.approvalId, 'deny', 'The lead blocked this.')
+      }
+      await until(() => events(r.session, 'turn_completed').length === 2)
+      const end = last(r.session)
+      if (unused || decision === 'allow_session') {
+        assert.equal(events(r.session, 'approval_requested').length, 1)
+        assert.equal(end.status, 'completed')
+      } else {
+        assert.deepEqual([end.status, end.reason, end.error], ['failed', 'permission_denied', 'The lead blocked this.'])
+      }
+      if (unused || decision === 'deny') {
+        await r.session.deliver(r.provider, 'Try another approach.', 'queue')
+        await until(() => r.provider.pendingApprovals(r.session).length === 1)
+        const [followup] = r.provider.pendingApprovals(r.session)
+        r.provider.resolveApproval(r.session, followup, 'deny')
+        await until(() => events(r.session, 'turn_completed').length === 3)
+        assert.equal(last(r.session).status, 'completed')
+        assert.equal(last(r.session).finalText, 'Finished another way.')
+      }
+    })
+  }
+})
+
+test('Grok YOLO allows actions at the bridge and keeps hard denies and native questions', async (t) => {
+  const r = fake(t, [[{ ...fixture('question.json'), request: true }]])
+  await r.start(true, true)
+  assert.equal(r.session.nativeRef.yolo, true)
+  assert.deepEqual(await r.hook('run_terminal_command', { command: 'printf yolo' }), { decision: 'allow' })
+  assert.match((await r.hook('schedule')).reason, /scheduled runs are disabled/)
+  assert.deepEqual(await r.hook('ask_user_question'), { decision: 'allow' })
+  await until(() => r.provider.pendingQuestions(r.session).length > 0)
+  const [question] = r.provider.pendingQuestions(r.session)
+  assert.equal(await r.provider.answerQuestion(r.session, question, { q0: ['Blue'] }, false), true)
+  await until(() => !!last(r.session))
+  assert.equal(events(r.session, 'approval_requested').length, 0)
+  assert.equal(last(r.session).status, 'completed')
 })
 
 test('deferring a question stops the turn and keeps queued lead input', async (t) => {

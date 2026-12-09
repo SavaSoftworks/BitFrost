@@ -6,7 +6,7 @@
 
 // Each provider runs model requests through its app, which keeps all credentials.
 // Stop a turn if the app runs a different model.
-import type { Decision } from './events.ts'
+import type { ApprovalDecision, Decision } from './events.ts'
 import type { Session } from './session.ts'
 
 type Json = any
@@ -31,6 +31,7 @@ export type SpawnRequest = {
   developerInstructions?: string
   canAskUser?: boolean
   autoReview?: boolean
+  yolo?: boolean
   title?: string
   ephemeral?: boolean
 }
@@ -38,6 +39,7 @@ export type SpawnRequest = {
 export type ProviderCapabilities = {
   steer: boolean // Join mid-turn input to the running turn.
   autoReview: boolean
+  yolo: boolean
   questions: boolean
   // Report which actions reach approval_requested; other actions run without asking.
   gates: 'all' | 'destructive'
@@ -71,7 +73,9 @@ export interface Provider {
   disposeSession?(session: Session): void
 
   pendingApprovals(session: Session): string[]
-  resolveApproval(session: Session, approvalId: string, decision: Decision, reason?: string): boolean
+  resolveApproval(session: Session, approvalId: string, decision: ApprovalDecision, reason?: string): boolean
+  // Allow grants the next matching request once, allow_session grants it for the task, and deny forgets it.
+  settleDeferred(session: Session, approvalId: string, decision: Decision): boolean
   pendingQuestions(session: Session): string[]
   // Map question IDs to answers; defer pauses the turn until the lead agent replies.
   answerQuestion(session: Session, questionId: string, answers: Record<string, string[]> | null, defer: boolean): Promise<boolean>

@@ -20,7 +20,9 @@
 </p>
 <br />
 
-BitFrost lets Claude Code delegate tasks to models through coding apps installed on your machine.
+<p align="center"><b>Bring your own frontier. Promote Claude to management.</b></p>
+
+BitFrost turns Claude Code into one pipeline for every model you use, sending each task to the model that handles it best through the coding apps already on your machine.
 
 Works in Claude Code (CLI and desktop app), on Linux and macOS 12.3+.
 
@@ -32,7 +34,7 @@ Works in Claude Code (CLI and desktop app), on Linux and macOS 12.3+.
 
 Subagent permission requests and questions come straight to you.
 
-In auto mode, Claude answers subagent questions and a safety review decides permission requests.
+In auto mode, Claude answers subagent questions. With Review model selected, Codex and Antigravity use their own permission settings. BitFrost still blocks Antigravity's nested agents and schedules and reports actions Antigravity refuses headless.
 
 <p align="center">
   <img src="assets/screen2.png" alt="A GPT-6.1 Sol subagent asking the user which language to use" width="768">
@@ -111,11 +113,11 @@ bitfrost
 ```
 
 <p align="center" float="left">
-<img src="assets/screen3.png" alt="BitFrost terminal interface with Models, Settings and Status menu options">
-<img src="assets/screen4.png" alt="BitFrost Models page showing OpenCode models and usage statistics">
+<img src="assets/screen5.png" alt="BitFrost terminal interface with Models, Settings and Status menu options">
+<img src="assets/screen6.png" alt="BitFrost Models page showing OpenCode models and usage statistics">
 </p>
 
-Models manages providers, models and usage statistics. Settings configures Claude profiles, official handback, history retention and app locations. Status shows sessions and daemon activity.
+Models manages providers, models and usage statistics. Settings configures Claude profiles, Auto mode, official handback, history retention and app locations. Status shows sessions and daemon activity.
 
 Press Tab, or your controller's left shoulder button, to view controls. Keyboard and mouse are supported on both platforms; gamepads such as Nintendo Switch Pro, DualSense and Xbox controllers are supported on Linux.
 
@@ -135,7 +137,7 @@ Use any mix of these.
 | OpenCode, Oh My Pi, Crush               | Various         | only once you turn them on in the config screen or `~/.config/bitfrost/config.json` |
 | Gemini CLI                              | Gemini          | only once you turn it on, the same way |
 | Grok Build                              | Grok            | only once you turn it on |
-| Antigravity                             | Gemini, gpt-oss | only once you turn it on, with an API key or a business account |
+| Antigravity                             | Gemini, gpt-oss | only once you turn it on and sign in to Antigravity |
 
 Codex and ZCode are fully supported. The others are experimental.
 
@@ -183,11 +185,15 @@ Once Claude understands the assignment, ask it to save that as a rule in your CL
 - GLM needs a Z.ai individual coding plan. ZCode only offers Teams, Start plans, free usage, bigmodel and its other providers inside its desktop app, not to outside tools, so BitFrost can't use them.
 - Windows is not a supported platform. It may work via WSL, but it also may not.
 - Gemini CLI requires Gemini Code Assist Standard/Enterprise, Google Cloud access or a paid API key. [Google ended free and Google AI Pro/Ultra access in June 2026](https://github.com/google-gemini/gemini-cli/discussions/27274).
-- ZCode's own auto mode doesn't work. When Claude Code is in auto mode, BitFrost reviews GLM's permission requests with a short Claude (Sonnet) check instead, which counts toward your Claude usage.
+- ZCode's own auto mode doesn't work. When Claude Code is in auto mode, BitFrost follows your Auto mode setting instead:
+  - Review model checks GLM's permission requests with Claude, which counts toward your Claude usage.
+  - YOLO mode runs ZCode in its own YOLO mode, with no checks.
+  - Ask the orchestrator lets the Claude session that started the subagent decide.
 - Oh My Pi may only ask permission for commands, deletes and moves, not ordinary file edits.
 - Grok Build has no mid-turn steering. A message you send while it works waits for its next turn.
 - Antigravity keeps BitFrost conversations in its own history (`~/.gemini/antigravity-cli/conversations`).
-- In OpenCode, denying a permission request ends that subagent's turn.
+- ~~In OpenCode, denying a permission request ends that subagent's turn.~~
+  - Fixed in v1.0.0
 - BitFrost disables OpenCode's subagents and Oh My Pi's advisor, subagents and prewalk. Crush uses your selected model for helper work such as titles and summaries too.
 - BitFrost relies on Claude Code's function hooks, which are still experimental. A Claude Code update, or Anthropic switching the feature off remotely, can turn BitFrost off until it's fixed.
 
@@ -208,7 +214,9 @@ Once Claude understands the assignment, ask it to save that as a rule in your CL
 
 BitFrost runs supported coding apps on your machine. Those apps handle authentication and model requests using your accounts. You need valid access to each provider you use; usage counts toward that provider's limits and charges.
 
-BitFrost refuses to run Antigravity when it is signed in to a personal Google account, because Antigravity's terms don't allow using it through another tool that way. The [guide's Antigravity section](GUIDE.md#antigravity) explains how to sign in, and [why the models may disappear](GUIDE.md#why-did-my-antigravity-models-disappear).
+As of December 2026, Google's terms allow other tools to call the unmodified Antigravity harness as a tool or subagent and run its CLI headless. This applies on any plan, including the free tier for personal Google accounts. [Antigravity terms](https://antigravity.google/terms) · [Antigravity FAQ](https://antigravity.google/docs/faq/)
+
+BitFrost runs the unmodified Antigravity CLI through its supported plugin and hook interfaces. BitFrost never reads or reuses Antigravity credentials, proxies its models into another agent loop, or pools or shares plans.
 
 BitFrost does not resell or pool account access, or bypass quotas or access restrictions. You are responsible for following the applicable provider and app terms, including any plan or workplace restrictions.
 

@@ -9,6 +9,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -115,7 +116,7 @@ test('ZCode disables subagents, workflows, and scheduled runs with one CLI argum
   for (const { args } of run.sent()) {
     const i = args.indexOf('--disallowed-tools')
     assert.ok(i >= 0)
-    assert.equal(args[i + 1], 'Agent,CreateWorkflow,AmendWorkflow,CronCreate,OffPeakCreate')
+    assert.equal(args[i + 1], 'Agent,CreateWorkflow,AmendWorkflow,SaveWorkflow,ResumeWorkflowRun,CronCreate,OffPeakCreate')
     assert.equal(args[i + 2], '--output-format')
     assert.equal(args[args.indexOf('--cwd') + 1], run.dir)
     assert.equal(args[args.indexOf('--mode') + 1], 'edit')
@@ -130,8 +131,8 @@ test('ZCode bridge denies subagents, workflows, and scheduled runs before harmle
       await run.adapter.spawnSession(run.session, { model: 'GLM-test', cwd: run.dir, prompt: 'hello', canAskUser })
       await until('native session', () => !!run.session.nativeRef?.zcodeSessionId)
       const state = (run.adapter as any).states.get(run.session.info.id)
-      for (const tool of ['Agent', 'CreateWorkflow', 'AmendWorkflow', 'CronCreate', 'OffPeakCreate']) {
-        state.grants.add(`${tool}:{}`)
+      for (const tool of ['Agent', 'CreateWorkflow', 'AmendWorkflow', 'SaveWorkflow', 'ResumeWorkflowRun', 'CronCreate', 'OffPeakCreate']) {
+        state.approvals.task.add(`${tool}:{}`)
         for (const scope of ['none', 'workspace', undefined]) {
           const reply = await Promise.race([
             run.adapter.bridge(state.token, { tool_name: tool, tool_input: {}, sideEffectScope: scope }),
@@ -145,9 +146,125 @@ test('ZCode bridge denies subagents, workflows, and scheduled runs before harmle
       assert.deepEqual(run.adapter.pendingApprovals(run.session), [])
       assert.equal(run.session.events.some((e) => e.type === 'approval_requested'), false)
       const args = run.sent()[0].args
-      assert.equal(args[args.indexOf('--disallowed-tools') + 1], 'Agent,CreateWorkflow,AmendWorkflow,CronCreate,OffPeakCreate')
+      assert.equal(args[args.indexOf('--disallowed-tools') + 1], 'Agent,CreateWorkflow,AmendWorkflow,SaveWorkflow,ResumeWorkflowRun,CronCreate,OffPeakCreate')
     })
   }
+})
+
+async function serveHooks(t: any, run: ReturnType<typeof fake>) {
+  const server = http.createServer(async (req, res) => {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    const reply = await run.adapter.bridge(String(req.headers['x-bitfrost-token']), JSON.parse(body))
+    res.end(reply ? JSON.stringify(reply) : '')
+  })
+  await new Promise<void>((resolve) => server.listen(path.join(run.dir, 'socket'), resolve))
+  t.after(() => { server.closeAllConnections(); server.close() })
+}
+
+test('ZCode refuses an unkeyed action without asking and keeps any classified failure', async (t) => {
+  const refusal = 'This BitFrost task runs without asking, so actions that need approval are refused.'
+  for (const [code, reason] of [['1005', 'quota_exhausted'], ['3002', 'rate_limited'], ['1006', 'auth'], ['unknown', 'permission_denied'], [null, 'permission_denied']]) {
+    await t.test(String(code), async (t) => {
+      const call = { hook: { tool_name: 'Bash', tool_input: { command: 'printf retry' } } }
+      const scheduled = { type: 'tool.updated', payload: { kind: 'scheduled', toolCallId: 'native-call', toolName: 'Bash' } }
+      const fail = { type: 'turn.failed', payload: { error: { providerErrorCode: code, message: 'Provider error.' } } }
+      const run = fake(t, { first: [native, call, scheduled, ...(code ? [fail] : [])] })
+      await serveHooks(t, run)
+      const { adapter, session } = run
+      await adapter.spawnSession(session, { model: 'GLM-test', cwd: run.dir, prompt: 'Start.' })
+      await until('turn end', () => session.events.some((e) => e.type === 'turn_completed'))
+      assert.equal(session.events.some((e) => e.type === 'approval_requested'), false)
+      assert.equal(run.sent().find((e) => e.reply)?.reply.hookSpecificOutput.permissionDecisionReason, refusal)
+      const end = session.events.find((e) => e.type === 'turn_completed')
+      assert.equal(end?.reason, reason)
+      assert.equal(end?.error, reason === 'permission_denied' ? refusal : `Provider error.\n${refusal}`)
+    })
+  }
+})
+
+test('ZCode discards an unused settled allow after its next turn', async (t) => {
+  const call = { hook: { tool_name: 'Bash', tool_use_id: 'retry', tool_input: { command: 'printf retry' } } }
+  const run = fake(t, { first: [native, call], resumed: [] })
+  await serveHooks(t, run)
+  const { adapter, session } = run
+  const ends = () => session.events.filter((e) => e.type === 'turn_completed')
+  await adapter.spawnSession(session, { model: 'GLM-test', cwd: run.dir, prompt: 'Start.', canAskUser: true })
+  await until('first approval', () => adapter.pendingApprovals(session).length === 1)
+  const [original] = adapter.pendingApprovals(session)
+  assert.equal(adapter.resolveApproval(session, original, 'defer'), true)
+  await until('first turn end', () => ends().length === 1)
+  assert.equal(adapter.settleDeferred(session, original, 'allow'), true)
+  await session.deliver(adapter, 'Do something else.', 'queue')
+  await until('second turn end', () => ends().length === 2)
+  fs.writeFileSync(path.join(run.dir, 'scenario.json'), JSON.stringify({ resumed: [call] }))
+  await session.deliver(adapter, 'Retry.', 'queue')
+  await until('fresh approval', () => adapter.pendingApprovals(session).length === 1)
+  const [fresh] = adapter.pendingApprovals(session)
+  assert.notEqual(fresh, original)
+  adapter.resolveApproval(session, fresh, 'deny')
+  await until('third turn end', () => ends().length === 3)
+})
+
+test('ZCode settles deferred approvals on resume and reports silent permission denials', async (t) => {
+  for (const decision of ['allow', 'allow_session', 'deny'] as const) {
+    await t.test(decision, async (t) => {
+      const call = (id: string) => ({ hook: { tool_name: 'Bash', tool_input: { command: 'printf retry' }, tool_use_id: id }, endOnDeny: true })
+      const run = fake(t, { first: [native, call('original')], resumed: [call('first'), call('second'), { type: 'result', response: 'Done.' }] })
+      await serveHooks(t, run)
+      const { adapter, session } = run
+      const ends = () => session.events.filter((e) => e.type === 'turn_completed')
+      const approvals = () => session.events.filter((e) => e.type === 'approval_requested')
+      await adapter.spawnSession(session, { model: 'GLM-test', cwd: run.dir, prompt: 'Start.', canAskUser: true })
+      await until('first approval', () => approvals().length === 1)
+      const original = approvals()[0].approvalId
+      assert.equal(adapter.resolveApproval(session, original, 'defer', 'Wait for the lead.'), true)
+      await session.stop(adapter, 'host', { preserveQueue: true })
+      assert.equal(ends()[0].status, 'interrupted')
+      assert.equal(session.events.find((e) => e.type === 'approval_resolved')?.decision, 'deny')
+      assert.equal(adapter.settleDeferred(session, original, decision), true)
+      assert.equal(adapter.settleDeferred(session, original, decision), false)
+      await session.deliver(adapter, 'Retry.', 'queue')
+      if (decision !== 'allow_session') {
+        await until('retry approval', () => approvals().length === 2)
+        const retry = approvals()[1]
+        assert.equal(retry.itemId, decision === 'allow' ? 'second' : 'first')
+        adapter.resolveApproval(session, retry.approvalId, 'deny', 'The lead blocked this.')
+      }
+      await until('retry ended', () => ends().length === 2)
+      if (decision === 'allow_session') {
+        assert.equal(approvals().length, 1)
+        assert.equal(ends()[1].status, 'completed')
+      } else {
+        const end = ends()[1]
+        assert.deepEqual([end.status, end.reason, end.error], ['failed', 'permission_denied', 'The lead blocked this.'])
+      }
+    })
+  }
+})
+
+test('ZCode native YOLO still runs the bridge for hard denies and questions after attach', async (t) => {
+  const run = fake(t, { resumed: [
+    { hook: { tool_name: 'Bash', tool_input: { command: 'printf yolo' }, tool_use_id: 'command' } },
+    { hook: { tool_name: 'CronCreate', tool_use_id: 'scheduled' } },
+    { hook: { tool_name: 'AskUserQuestion', tool_input: { questions: [{ question: 'Which color?' }] }, tool_use_id: 'question' } },
+    { type: 'result', response: 'Done.' },
+  ] })
+  await serveHooks(t, run)
+  run.session.info.id = 'zcode-attached'
+  run.session.setNativeRef({ zcodeSessionId: 'native-zcode', canAsk: true, yolo: true })
+  await run.adapter.attach(run.session, run.session.nativeRef)
+  await run.session.deliver(run.adapter, 'Retry.', 'queue')
+  await until('question', () => run.adapter.pendingQuestions(run.session).length === 1)
+  await run.adapter.answerQuestion(run.session, run.adapter.pendingQuestions(run.session)[0], { q0: ['Blue'] }, false)
+  await until('turn ended', () => run.session.events.some((e) => e.type === 'turn_completed'))
+  const [launch, command, scheduled, question] = run.sent()
+  assert.equal(launch.args[launch.args.indexOf('--mode') + 1], 'yolo')
+  assert.equal(command.reply, null)
+  assert.match(scheduled.reply.hookSpecificOutput.permissionDecisionReason, /scheduled outside BitFrost/)
+  assert.equal(question.reply.hookSpecificOutput.updatedInput.answers['Which color?'], 'Blue')
+  assert.equal(run.session.events.some((e) => e.type === 'approval_requested'), false)
+  assert.equal(run.session.events.find((e) => e.type === 'turn_completed')?.status, 'completed')
 })
 
 const builtInInput = { url: 'https://www.unix.com/man-page/osx/1/diff/', retain_images: false }
@@ -456,7 +573,7 @@ test('a process group is stopped only by the helper that started it, or after th
 
 test('ZCode deferred questions never wait on a hung stop and preserve queued lead input', async (t) => {
   const run = fake(t, { first: [native], wait: true })
-  await run.adapter.spawnSession(run.session, { model: 'GLM-test', cwd: run.dir, prompt: 'hello' })
+  await run.adapter.spawnSession(run.session, { model: 'GLM-test', cwd: run.dir, prompt: 'hello', canAskUser: true })
   await until('native session', () => !!run.session.nativeRef?.zcodeSessionId)
   const state = (run.adapter as any).states.get(run.session.info.id)
   const question = run.adapter.bridge(state.token, { tool_name: 'AskUserQuestion', tool_input: { questions: [{ question: 'Which?', options: [] }] } })

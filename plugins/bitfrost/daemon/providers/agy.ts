@@ -4,9 +4,7 @@
 // BitFrost is free software: you can share and change it under the GNU General
 // Public License, version 3 only. It comes with no warranty. See LICENSE.
 
-// Run one Antigravity CLI process per task, in print mode with stream-json in and out.
-// Print mode refuses whatever needs permission, so Antigravity runs with permission
-// prompts off and BitFrost's bridge plugin gates every tool call through a PreToolUse hook.
+// Antigravity runs in print mode. In Review model mode its own permission settings apply.
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
@@ -14,25 +12,24 @@ import os from 'node:os'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
-import type { AgentEventBody, Decision, EndReason, Question } from '../events.ts'
+import type { AgentEventBody, ApprovalDecision, Decision, EndReason, Question } from '../events.ts'
 import type { HarnessModel, Provider, ProviderCapabilities, ProviderEnv, ProviderFactory, SpawnRequest } from '../provider.ts'
 import type { Session } from '../session.ts'
 import { killOwnedGroup, processIdentity, type ProcessIdentity } from '../process.ts'
-import { blankTool, claudeTool, describeAction, grantKeyOf, inside, objectOf, unifiedDiff, vendorOf, type ToolCall } from './acp-shapes.ts'
+import { ApprovalGrants, blankTool, classifyProviderError, claudeTool, describeAction, grantKeyOf, objectOf, unifiedDiff, vendorOf, type ToolCall } from './acp-shapes.ts'
 import { killGroup, readOnlyCommand } from './crush.ts'
 
 type Json = any
 
 const PLUGIN_NAME = 'bitfrost-bridge'
-// Listing also rechecks the sign-in, so a list is kept only briefly.
 const MODELS_TTL_MS = 5 * 60_000
 const IDLE_MS = 10 * 60_000
 const STOP_GRACE_MS = 5_000
-const AUTH_WAIT_MS = 15_000
+const DIFF_BYTES = 32 * 1024
 const EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 
-const READ_ONLY = new Set(['view_file', 'list_dir', 'grep_search', 'find_by_name', 'codebase_search', 'view_file_outline', 'view_code_item', 'view_content_chunk', 'command_status', 'list_permissions', 'list_resources', 'list_plugin_accounts', 'wait', 'wait_5_seconds', 'finish'])
-const FILE_TOOLS = new Set(['write_to_file', 'replace_file_content', 'multi_replace_file_content', 'sed_file', 'notebook_edit'])
+const READ_ONLY = new Set(['view_file', 'read_file', 'list_dir', 'grep_search', 'find_by_name', 'codebase_search', 'view_file_outline', 'view_code_item', 'view_content_chunk', 'command_status', 'list_permissions', 'list_resources', 'list_plugin_accounts', 'wait', 'wait_5_seconds', 'finish'])
+const FILE_TOOLS = new Set(['write_to_file', 'write_file', 'edit_file', 'replace_file_content', 'multi_replace_file_content', 'sed_file', 'notebook_edit'])
 // No nested subagents, agent messaging, workflows, or runs scheduled outside BitFrost.
 const DISALLOWED = new Set(['invoke_subagent', 'define_subagent', 'manage_subagents', 'browser_subagent', 'send_message', 'manage_inbox', 'run_workflow', 'schedule'])
 const PERMISSION_TOOLS = new Set(['ask_permission', 'ask_custom_permission'])
@@ -49,31 +46,41 @@ export type AgyOptions = {
   bridgeLoaded?: () => Promise<boolean>
   node?: string
   idleMs?: number
-  authWaitMs?: number
 }
 
-type Proc = { child: ChildProcess; identity: ProcessIdentity | null; skip: boolean; verified: boolean; stopping: boolean; stderr: string; exited: boolean; gone: Promise<void>; done: () => void; idle: NodeJS.Timeout | null; denied: number; auth: { file: string; read: number } }
+type Proc = { child: ChildProcess; token: string; identity: ProcessIdentity | null; skip: boolean; autoReview: boolean; verified: boolean; stopping: boolean; stderr: string; exited: boolean; gone: Promise<void>; done: () => void; idle: NodeJS.Timeout | null; denied: number }
 
 type Turn = {
   id: string
   proc: Proc | null
+  autoReview: boolean
+  passedStep: number
+  refusedStep: number
+  refusedCalls: number
+  progressStep: number
+  reviewDenial: string | null
   lines: number
   interrupted: boolean
   wrongModel: string | null
   failure: { reason: EndReason; error: string } | null
+  denied: string | null
   texts: Map<string, string>
   finalText: string
   started: Set<string>
+  calls: Map<string, Call>
+  edits: Map<string, Promise<void>>
+  realCwd?: Promise<string | null>
 }
 
-type Call = { name: string; args: Json; file?: string; old?: string | null }
+type Call = { name: string; args: Json; file?: string; editPath?: string; old?: string | null; passed?: boolean }
 
 type State = {
   session: Session
-  token: string
   cwd: string
   model: string
   canAsk: boolean
+  yolo: boolean
+  autoReview: boolean
   intro: string | null
   conversationId: string | null
   proc: Proc | null
@@ -82,8 +89,7 @@ type State = {
   turn: Turn | null
   steer: string[]
   carry: string[]
-  calls: Map<string, Call>
-  grants: Set<string>
+  approvals: ApprovalGrants
   dead: boolean
 }
 
@@ -91,73 +97,16 @@ type Pending =
   | { kind: 'approval'; session: Session; grantKey: string; resolve: (reply: Json) => void }
   | { kind: 'question'; session: Session; questions: Question[]; resolve: (reply: Json) => void }
 
-type Listing = { at: number; auth?: string; models: HarnessModel[]; variants: Record<string, Record<string, string>> }
+type Listing = { at: number; models: HarnessModel[]; variants: Record<string, Record<string, string>> }
 
 const allow = () => ({ decision: 'allow' })
+const pass = () => ({ decision: 'pass' })
 const deny = (reason: string) => ({ decision: 'deny', reason })
+class MissingReviewBridge extends Error {}
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined)
 
-const SIGN_IN = "Sign Antigravity in with an API key or a business account; BitFrost can't use it with a personal Google account."
-
-// Antigravity's terms don't allow driving it from another tool while it's signed in to a
-// personal Google account; API keys and business accounts are fine. Each run says how it
-// signed in only in its own log, so anything BitFrost can't read counts as personal.
-// Every sign-in a log shows, null for one BitFrost can't read.
-function authMethods(log: string): (string | null)[] {
-  return log.split('\n').filter((l) => l.includes('applyAuthResult:')).map((l) => l.match(/\bauthMethod=([A-Za-z_]*)[,\s]/)?.[1].toLowerCase() ?? null)
-}
-
-// A run counts as refused when any of its sign-ins is.
-export function authMethodOf(log: string): string | null {
-  const all = authMethods(log)
-  const bad = all.findIndex((m) => authRefusal(m))
-  return bad === -1 ? all.at(-1) ?? null : all[bad]
-}
-
-// Only sign-ins known to be API keys or business accounts run; anything else is refused.
-const ALLOWED_AUTH = /^(?:gemini_api_key|vertex\w*|business_\w+|enterprise\w*)$/
-
-export function authRefusal(method: string | null | undefined): string | null {
-  if (!method) return `BitFrost couldn't tell how Antigravity is signed in, so it won't run it. ${SIGN_IN}`
-  if (/consumer|personal/.test(method)) return "Antigravity is signed in with a personal Google account. Its terms don't allow using it through another tool that way, so BitFrost won't run it. Sign it in with an API key or a business account to use it here."
-  if (!ALLOWED_AUTH.test(method)) return `Antigravity is signed in a way BitFrost doesn't recognize (${method}), so it won't run it. ${SIGN_IN}`
-  return null
-}
-
-// What a run logged since the last check; a partial last line waits for the next one.
-function readNew(file: string, from: number): { text: string; next: number } {
-  let fd: number
-  try { fd = fs.openSync(file, 'r') } catch { return { text: '', next: from } }
-  try {
-    const size = fs.fstatSync(fd).size
-    if (size <= from) return { text: '', next: from }
-    const buf = Buffer.alloc(size - from)
-    fs.readSync(fd, buf, 0, buf.length, from)
-    const end = buf.lastIndexOf(10) + 1
-    return { text: buf.subarray(0, end).toString('utf8'), next: from + end }
-  } finally { fs.closeSync(fd) }
-}
-
-const refused = (why: string) => Object.assign(new Error(why), { blocked: true })
-
-function drop(file: string) {
-  try { fs.rmSync(file, { force: true }) } catch {}
-}
-
-// Antigravity signs in within a second of starting and logs how.
-function waitForAuth(file: string, ms: number, gone: () => boolean): Promise<string | null> {
-  const until = Date.now() + ms
-  return new Promise((resolve) => {
-    const tick = () => {
-      let text = ''
-      try { text = fs.readFileSync(file, 'utf8') } catch {}
-      const method = authMethodOf(text)
-      if (method !== null || gone() || Date.now() >= until) return resolve(method)
-      setTimeout(tick, 100)
-    }
-    tick()
-  })
-}
+// Antigravity handles sign-in. BitFrost reports authentication errors from the CLI.
+const SIGN_IN = 'Open Antigravity and sign in.'
 
 function groupAlive(pgid: number): boolean {
   try { process.kill(-pgid, 0); return true } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM' }
@@ -198,7 +147,7 @@ export function foldModels(listing: string): Omit<Listing, 'at'> {
       provider: vendorOf(base),
       model: base,
       displayName: g.name || base,
-      description: 'Through your Antigravity API key or business account.',
+      description: 'Through Antigravity.',
       efforts,
       defaultEffort: g.ids.has('') || !efforts.length ? null : efforts.includes('medium') ? 'medium' : efforts[0],
       isDefault: !models.length,
@@ -212,7 +161,7 @@ export function agyEndReason(text: string): EndReason {
   if (/rate.?limit|RESOURCE_EXHAUSTED|\b429\b|too many requests/i.test(text)) return 'rate_limited'
   if (/sign(?:ed)?[ -]?in|log[ -]?in|authenticat|unauthori[sz]ed|UNAUTHENTICATED|\b401\b|\b403\b/i.test(text)) return 'auth'
   if (/context (?:window|length)|token limit|max(?:imum)? (?:output )?tokens|prompt is too long/i.test(text)) return 'max_tokens'
-  return 'error'
+  return classifyProviderError(text)
 }
 
 function stderrError(stderr: string): string | null {
@@ -234,8 +183,39 @@ function pathArg(args: Json, cwd: string): string | undefined {
   return undefined
 }
 
-function readOld(file: string): string | null | undefined {
-  try { return fs.statSync(file).size <= 1 << 20 ? fs.readFileSync(file, 'utf8') : undefined } catch { return null }
+async function realPath(file: string): Promise<string | null> {
+  try { return await fs.promises.realpath(file) } catch (e) {
+    if (!['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '')) return null
+    if ((await fs.promises.lstat(file).catch(() => null))?.isSymbolicLink()) return null
+    const parent = path.dirname(file)
+    if (parent === file) return null
+    const real = await realPath(parent)
+    return real ? path.join(real, path.basename(file)) : null
+  }
+}
+
+function insideWorkspace(file: string | null, cwd: string | null): boolean {
+  if (!file || !cwd) return false
+  const rel = path.relative(cwd, file)
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
+}
+
+async function readEditSnapshot(file: string): Promise<string | null | undefined> {
+  try {
+    const handle = await fs.promises.open(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK)
+    try {
+      const stat = await handle.stat()
+      if (!stat.isFile() || stat.size > DIFF_BYTES) return undefined
+      const buffer = Buffer.allocUnsafe(stat.size + 1)
+      const { bytesRead } = await handle.read(buffer)
+      if (bytesRead > stat.size) return undefined
+      return buffer.toString('utf8', 0, bytesRead)
+    } finally {
+      await handle.close()
+    }
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'ENOENT' ? null : undefined
+  }
 }
 
 function toolCallOf(name: string, args: Json, cwd: string, old?: string | null): ToolCall {
@@ -246,13 +226,23 @@ function toolCallOf(name: string, args: Json, cwd: string, old?: string | null):
     case 'run_command':
       return t('execute', { command: String(a.CommandLine ?? ''), ...(str(args.toolSummary) ? { description: args.toolSummary } : {}) })
     case 'view_file':
+    case 'read_file':
       return t('read', { file_path: file })
     case 'write_to_file':
-      return t('edit', { file_path: file, content: String(a.CodeContent ?? '') }, file && old !== undefined ? [{ type: 'diff', path: file, oldText: old, newText: String(a.CodeContent ?? '') }] : [])
+    case 'write_file': {
+      // write_to_file sends CodeContent; the runtime write_file sends Content.
+      const content = typeof a.CodeContent === 'string' ? a.CodeContent : typeof a.Content === 'string' ? a.Content : undefined
+      return t('edit', { file_path: file, ...(content !== undefined ? { content } : {}) },
+        file && old !== undefined && content !== undefined ? [{ type: 'diff', path: file, oldText: old, newText: content }] : [])
+    }
     case 'replace_file_content':
-      return typeof a.TargetContent === 'string' && typeof a.ReplacementContent === 'string'
-        ? t('edit', { file_path: file, old_string: a.TargetContent, new_string: a.ReplacementContent })
-        : t('edit', { file_path: file, ...a })
+    case 'edit_file': {
+      const [target, replacement] = name === 'edit_file' ? [a.Target, a.Replacement] : [a.TargetContent, a.ReplacementContent]
+      if (typeof target !== 'string' || typeof replacement !== 'string') return t('edit', { file_path: file, ...a })
+      const updated = name === 'edit_file' && typeof old === 'string' ? old.replace(target, () => replacement) : undefined
+      return t('edit', { file_path: file, old_string: target, new_string: replacement },
+        file && updated !== undefined && updated !== old ? [{ type: 'diff', path: file, oldText: old, newText: updated }] : [])
+    }
     case 'read_url_content':
       return t('fetch', { url: str(a.Url) ?? str(a.url) ?? '' })
     case 'search_web':
@@ -268,6 +258,7 @@ function shapeOf(name: string, args: Json, cwd: string): { name: string; input: 
     return { name: 'Bash', input: { command: where ? `ls '${where.replace(/'/g, `'\\''`)}'` : 'ls', description: 'List files' } }
   }
   const t = toolCallOf(name, args, cwd)
+  if ((name === 'write_to_file' || name === 'write_file') && t.rawInput.file_path) return { name: 'Write', input: t.rawInput }
   return claudeTool(t.kind, name, t.rawInput) ?? { name, input: t.rawInput }
 }
 
@@ -279,7 +270,7 @@ export class AgyProvider implements Provider {
   readonly id = 'agy'
   readonly displayName = 'Antigravity'
   readonly vendor = 'Google'
-  readonly capabilities: ProviderCapabilities = { steer: true, autoReview: false, questions: true, gates: 'all' }
+  readonly capabilities: ProviderCapabilities = { steer: true, autoReview: true, questions: true, yolo: true, gates: 'all' }
   readonly location: string
   readonly watch: string[]
   private opts: AgyOptions
@@ -292,31 +283,14 @@ export class AgyProvider implements Provider {
   private pending = new Map<string, Pending>()
   // Set once the bridge failed to load, so later runs keep permission prompts on.
   private unsafe = false
-  // Why the last check refused how Antigravity is signed in.
-  private refusal: string | null = null
-
   constructor(opts: AgyOptions) {
     this.opts = opts
     this.log = opts.log
     this.location = opts.bin
     this.watch = [opts.bin]
     this.cacheFile = path.join(opts.runDir, 'agy-models.json')
-  }
-
-  // A private file for one run's log, which holds the account's email address.
-  private authLog(): string {
-    const dir = path.join(this.opts.runDir, 'agy-auth')
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
-    return path.join(dir, `${randomUUID()}.log`)
-  }
-
-  private checked(method: string | null): string | null {
-    this.refusal = authRefusal(method)
-    if (this.refusal) {
-      this.listing = null
-      drop(this.cacheFile)
-    }
-    return this.refusal
+    void fs.promises.rm(path.join(opts.runDir, 'agy-auth'), { recursive: true, force: true })
+      .catch((e) => this.log(`agy: could not remove old sign-in logs: ${e.message}`))
   }
 
   async listModels(force = false): Promise<HarnessModel[]> {
@@ -327,29 +301,21 @@ export class AgyProvider implements Provider {
     if (!this.listing) {
       try { this.listing = JSON.parse(fs.readFileSync(this.cacheFile, 'utf8')) } catch {}
     }
-    // A list from before the sign-in check, or after a refusal, is fetched again.
-    if (!force && !this.refusal && this.listing && !authRefusal(this.listing.auth) && Date.now() - this.listing.at < MODELS_TTL_MS) return this.listing
+    if (!force && this.listing && Date.now() - this.listing.at < MODELS_TTL_MS) return this.listing
     this.fetching ??= this.fetchModels().finally(() => (this.fetching = null))
     return this.fetching
   }
 
   private fetchModels(): Promise<Listing> {
     return new Promise((resolve, reject) => {
-      const logFile = this.authLog()
-      execFile(this.opts.bin, [...(this.opts.args ?? []), '--log-file', logFile, 'models'], { timeout: 60_000, maxBuffer: 1 << 20 }, (err, stdout, stderr) => {
-        let method: string | null = null
-        try { method = authMethodOf(fs.readFileSync(logFile, 'utf8')) } catch {}
-        drop(logFile)
-        // Check first, so a failed listing on a refused sign-in still drops the old list.
-        const refusal = this.checked(method)
+      execFile(this.opts.bin, [...(this.opts.args ?? []), 'models'], { timeout: 60_000, maxBuffer: 1 << 20 }, (err, stdout, stderr) => {
         const folded = foldModels(String(stdout ?? ''))
-        if (!folded.models.length && (!refusal || method === null)) {
+        if (!folded.models.length) {
           const said = `${stdout ?? ''}\n${stderr ?? ''}\n${err?.message ?? ''}`
           const why = agyEndReason(said) === 'auth' ? `Antigravity is not signed in. ${SIGN_IN}` : `Antigravity listed no models: ${said.trim().split('\n').slice(-2).join(' ').slice(0, 300)}`
-          return reject(refusal ? refused(why) : new Error(why))
+          return reject(new Error(why))
         }
-        if (refusal) return reject(refused(refusal))
-        this.listing = { at: Date.now(), auth: method!, ...folded }
+        this.listing = { at: Date.now(), ...folded }
         try {
           fs.mkdirSync(path.dirname(this.cacheFile), { recursive: true, mode: 0o700 })
           fs.writeFileSync(this.cacheFile, JSON.stringify(this.listing), { mode: 0o600 })
@@ -373,17 +339,16 @@ export class AgyProvider implements Provider {
     const model = await this.variantOf(req.model, req.effort)
     session.info.id = `agy_${randomUUID()}`
     session.info.effort = req.effort ?? null
-    const st = this.track(session, req.cwd, model, !!req.canAskUser, req.developerInstructions ?? null, null)
-    session.setNativeRef({ conversationId: null, model, canAsk: st.canAsk })
+    const st = this.track(session, req.cwd, model, !!req.canAskUser, !!req.yolo, !!req.autoReview, req.developerInstructions ?? null, null)
+    session.setNativeRef({ conversationId: null, model, canAsk: st.canAsk, yolo: st.yolo, autoReview: st.autoReview })
     session.acceptInput(req.prompt, 'started')
     this.runTurn(st, req.prompt)
     return session.info.id
   }
 
-  private track(session: Session, cwd: string, model: string, canAsk: boolean, intro: string | null, conversationId: string | null): State {
-    const st: State = { session, token: randomUUID(), cwd, model, canAsk, intro, conversationId, proc: null, launching: null, dying: null, turn: null, steer: [], carry: [], calls: new Map(), grants: new Set(), dead: false }
+  private track(session: Session, cwd: string, model: string, canAsk: boolean, yolo: boolean, autoReview: boolean, intro: string | null, conversationId: string | null): State {
+    const st: State = { session, cwd, model, canAsk, yolo, autoReview: autoReview && !yolo, intro, conversationId, proc: null, launching: null, dying: null, turn: null, steer: [], carry: [], approvals: new ApprovalGrants(), dead: false }
     this.states.set(session.info.id, st)
-    this.byToken.set(st.token, st)
     return st
   }
 
@@ -404,7 +369,14 @@ export class AgyProvider implements Provider {
     if (!ref?.conversationId) throw new Error("Antigravity can't reopen this session: no conversation id was saved")
     const model = str(ref.model) ?? await this.variantOf(session.info.model, session.info.effort ?? undefined)
     if (ref.process) killOwnedGroup(ref.process, this.log)
-    this.track(session, session.info.cwd, model, !!ref.canAsk, null, String(ref.conversationId))
+    this.track(session, session.info.cwd, model, !!ref.canAsk, !!ref.yolo, !!ref.autoReview, null, String(ref.conversationId))
+  }
+
+  setAutoMode(session: Session) {
+    if (session.nativeRef?.yolo) return
+    const st = this.states.get(session.info.id)
+    if (st?.session === session) st.autoReview = true
+    session.setNativeRef({ ...session.nativeRef, autoReview: true })
   }
 
   kill(session: Session) {
@@ -449,12 +421,13 @@ export class AgyProvider implements Provider {
       setTimeout(() => { if (!proc.exited) killGroup(proc.child, 'SIGKILL') }, STOP_GRACE_MS).unref()
     }
     if (this.states.get(st.session.info.id) === st) this.states.delete(st.session.info.id)
-    this.byToken.delete(st.token)
   }
 
   private runTurn(st: State, text: string) {
-    const turn: Turn = { id: `agy_${randomUUID()}`, proc: null, lines: 0, interrupted: false, wrongModel: null, failure: null, texts: new Map(), finalText: '', started: new Set() }
+    if (st.proc && st.proc.autoReview !== st.autoReview) retire(st, st.proc, 'SIGTERM')
+    const turn: Turn = { id: `agy_${randomUUID()}`, proc: null, autoReview: st.autoReview, passedStep: -1, refusedStep: -1, refusedCalls: 0, progressStep: -1, reviewDenial: null, lines: 0, interrupted: false, wrongModel: null, failure: null, denied: null, texts: new Map(), finalText: '', started: new Set(), calls: new Map(), edits: new Map() }
     st.turn = turn
+    st.approvals.turnStarted()
     if (st.proc?.idle) { clearTimeout(st.proc.idle); st.proc.idle = null }
     st.session.push({ type: 'turn_started', turnId: turn.id })
     // Antigravity has no system prompt option, so the instructions lead the first message.
@@ -465,45 +438,52 @@ export class AgyProvider implements Provider {
 
   private async write(st: State, turn: Turn, text: string) {
     try {
-      const proc = st.proc ?? await (st.launching ??= this.launch(st).finally(() => (st.launching = null)))
+      const proc = st.proc ?? await (st.launching ??= this.launch(st, turn.autoReview).finally(() => (st.launching = null)))
       if (st.turn !== turn) return
       if (turn.interrupted) return this.finish(st, turn, 'interrupted', 'interrupted')
       if (proc.exited) throw new Error(stderrError(proc.stderr) ?? 'it exited at once')
-      if (this.signedOut(st, proc)) throw refused(this.refusal!)
       turn.proc = proc
       turn.lines++
       proc.child.stdin!.write(JSON.stringify({ event: 'user', message: { content: text } }) + '\n')
     } catch (e) {
       if (turn.interrupted) this.finish(st, turn, 'interrupted', 'interrupted')
-      else if ((e as Json).blocked) this.finish(st, turn, 'failed', 'auth', (e as Error).message)
-      else this.finish(st, turn, 'failed', 'crashed', `Antigravity could not run: ${(e as Error).message}`)
+      else {
+        const said = (e as Error).message
+        const classified = agyEndReason(said)
+        const reason = classified === 'error' && !(e instanceof MissingReviewBridge) ? 'crashed' : classified
+        this.finish(st, turn, 'failed', reason, `Antigravity could not run: ${said}${reason === 'auth' ? ` ${SIGN_IN}` : ''}`)
+      }
     }
   }
 
-  private async launch(st: State): Promise<Proc> {
+  private async launch(st: State, autoReview: boolean): Promise<Proc> {
     const check = this.opts.bridgeLoaded ?? (() => Promise.resolve(false))
-    const skip = !this.unsafe && await check().catch(() => false)
-    if (!skip) this.log('agy: the BitFrost bridge plugin is not loaded in Antigravity, so it will refuse every action that needs permission (run: bitfrostd setup agy)')
+    const bridged = !this.unsafe && await check().catch(() => false)
+    if (!bridged && autoReview) throw new MissingReviewBridge('Review model mode needs the BitFrost bridge plugin. Run bitfrostd setup agy')
+    if (!bridged && st.yolo) throw new Error('YOLO mode needs the BitFrost bridge plugin. Run bitfrostd setup agy')
+    if (!bridged) this.log('agy: the BitFrost bridge plugin is not loaded in Antigravity, so it will refuse every action that needs permission (run: bitfrostd setup agy)')
+    const skip = bridged && !autoReview
     await st.dying
     if (st.dead) throw new Error('the task was stopped')
-    const logFile = this.authLog()
-    const args = ['--log-file', logFile, '-p=', '--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands', '--model', st.model]
+    const args = ['-p=', '--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands', '--model', st.model]
     if (skip) args.push('--dangerously-skip-permissions')
     if (st.conversationId) args.push('--conversation', st.conversationId)
     const mark = randomUUID()
+    const token = randomUUID()
     const child = spawn(this.opts.bin, [...(this.opts.args ?? []), ...args], {
       cwd: st.cwd,
       detached: true,
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, BITFROST_SOCKET: this.opts.socket, BITFROST_AGY_TOKEN: st.token, BITFROST_AGY_PROC: mark, BITFROST_NODE: this.opts.node ?? process.execPath },
+      env: { ...process.env, BITFROST_SOCKET: this.opts.socket, BITFROST_AGY_TOKEN: token, BITFROST_AGY_PROC: mark, BITFROST_NODE: this.opts.node ?? process.execPath },
     })
     let done = () => {}
     const gone = new Promise<void>((resolve) => (done = resolve))
     // A restarted helper finds the group through the saved session and stops what is left of it.
     const identity = child.pid ? processIdentity(child.pid, mark, 'BITFROST_AGY_PROC') : null
     if (identity) st.session.setNativeRef({ ...st.session.nativeRef, process: identity })
-    const proc: Proc = { child, identity, skip, verified: false, stopping: false, stderr: '', exited: false, gone, done, idle: null, denied: 0, auth: { file: logFile, read: 0 } }
+    const proc: Proc = { child, token, identity, skip, autoReview, verified: false, stopping: false, stderr: '', exited: false, gone, done, idle: null, denied: 0 }
     st.proc = proc
+    this.byToken.set(token, st)
     child.stdin!.on('error', (e) => this.log(`agy stdin: ${e.message}`))
     child.stderr!.on('data', (d) => {
       proc.stderr = (proc.stderr + String(d)).slice(-4000)
@@ -534,39 +514,14 @@ export class AgyProvider implements Provider {
       exitTimer.unref()
     })
     child.on('close', ended)
-    // No prompt goes in until the run has shown how it signed in. The log stays until the
-    // process ends, so later sign-ins are checked too.
-    const method = await waitForAuth(logFile, this.opts.authWaitMs ?? AUTH_WAIT_MS, () => proc.exited || st.dead)
-    if (proc.exited || st.dead) return proc
-    const refusal = this.checked(method)
-    if (refusal) {
-      this.log(`agy: refused the run: ${method === null ? 'no sign-in found in its log' : `signed in as ${method}`}`)
-      drop(logFile)
-      retire(st, proc, 'SIGKILL')
-      throw refused(refusal)
-    }
     return proc
   }
 
-  // True when the run has signed in again in a way that is refused; it is then stopped.
-  private signedOut(st: State, proc: Proc): boolean {
-    const { text, next } = readNew(proc.auth.file, proc.auth.read)
-    proc.auth.read = next
-    if (!text.includes('applyAuthResult:')) return false
-    const method = authMethodOf(text)
-    const refusal = this.checked(method)
-    if (!refusal) return false
-    this.log(`agy: refused the run: it signed in again ${method === null ? 'in a way BitFrost could not read' : `as ${method}`}`)
-    if (st.turn?.proc === proc && !st.turn.failure) st.turn.failure = { reason: 'auth', error: refusal }
-    retire(st, proc, 'SIGKILL')
-    return true
-  }
-
-  private onExit(st: State, proc: Proc, code: number | null, signal: NodeJS.Signals | null) {
+  private async onExit(st: State, proc: Proc, code: number | null, signal: NodeJS.Signals | null) {
     if (proc.exited) return
     proc.exited = true
+    this.byToken.delete(proc.token)
     proc.done()
-    drop(proc.auth.file)
     if (proc.idle) clearTimeout(proc.idle)
     if (st.proc === proc) st.proc = null
     if (proc.stopping) killLeftovers(proc.child)
@@ -576,11 +531,13 @@ export class AgyProvider implements Provider {
     }
     const turn = st.turn
     if (!turn || turn.proc !== proc) return
+    if (turn.edits.size) await Promise.all(turn.edits.values())
+    if (st.turn !== turn) return
     this.dropPending(st.session, 'Antigravity stopped.')
-    if (turn.interrupted && !turn.wrongModel && !turn.failure) return this.finish(st, turn, 'interrupted', 'interrupted')
-    if (turn.wrongModel || turn.failure) return this.finish(st, turn, 'failed')
     const said = stderrError(proc.stderr) ?? `exit ${code ?? signal}`
     const reason = agyEndReason(said)
+    if (turn.wrongModel || turn.failure) return this.finish(st, turn, 'failed')
+    if (turn.interrupted && reason === 'error') return this.finish(st, turn, 'interrupted', 'interrupted')
     this.log(`agy exited mid-turn code=${code} signal=${signal}: ${proc.stderr.trim().slice(-500)}`)
     this.finish(st, turn, 'failed', reason === 'error' ? 'crashed' : reason, `Antigravity stopped: ${said}${reason === 'auth' ? ` ${SIGN_IN}` : ''}`)
   }
@@ -603,7 +560,7 @@ export class AgyProvider implements Provider {
   private onStep(st: State, proc: Proc, turn: Turn, s: Json) {
     if (turn.wrongModel || turn.failure) return
     // The PreInvocation hook runs before every model request, so a request without it means no gate.
-    if (proc.skip && !proc.verified && (s.step_type === 'agent_response' || s.step_type === 'tool')) {
+    if ((proc.skip || proc.autoReview) && !proc.verified && (s.step_type === 'agent_response' || s.step_type === 'tool')) {
       this.unsafe = true
       turn.failure = { reason: 'error', error: 'Antigravity did not load the BitFrost bridge plugin, so BitFrost stopped it before it could act unchecked. Run: bitfrostd setup agy' }
       retire(st, proc, 'SIGKILL')
@@ -612,7 +569,13 @@ export class AgyProvider implements Provider {
     const id = `${s.conversation_id ?? st.conversationId}:${s.step_index}`
     const emit = (body: AgentEventBody) => st.session.push(body)
     if (s.step_type === 'agent_response') {
-      const text = (turn.texts.get(id) ?? '') + (typeof s.text_delta === 'string' ? s.text_delta : '')
+      const delta = typeof s.text_delta === 'string' ? s.text_delta : ''
+      if (delta.trim()) {
+        turn.denied = null
+        turn.reviewDenial = null
+        turn.progressStep = Math.max(turn.progressStep, Number(s.step_index))
+      }
+      const text = (turn.texts.get(id) ?? '') + delta
       turn.texts.set(id, text)
       st.session.live = { activity: 'responding', partialText: text || turn.finalText || null, updatedAt: Date.now() }
       if (s.state === 'ACTIVE') return
@@ -631,7 +594,7 @@ export class AgyProvider implements Provider {
 
   private onTool(st: State, turn: Turn, id: string, s: Json, emit: (b: AgentEventBody) => void) {
     const name = String(s.tool_name ?? s.tool_info?.name ?? 'tool')
-    const call = st.calls.get(id)
+    const call = turn.calls.get(id)
     const args = objectOf(call?.args ?? s.tool_info?.parameters)
     const cwd = str(args.Cwd) ?? st.cwd
     st.session.live = { activity: 'working', partialText: turn.finalText || null, updatedAt: Date.now() }
@@ -645,8 +608,17 @@ export class AgyProvider implements Provider {
     }
     // Edits are announced when they finish, with their diff.
     if (s.state === 'ACTIVE') return FILE_TOOLS.has(name) ? undefined : start()
-    st.calls.delete(id)
-    const ok = s.state === 'DONE'
+    turn.calls.delete(id)
+    const ok = s.state === 'DONE' && !s.tool_info?.error
+    const step = Number(s.step_index)
+    if (call?.passed) {
+      turn.passedStep = Math.max(turn.passedStep, step)
+      if (!ok) {
+        turn.refusedStep = Math.max(turn.refusedStep, step)
+        turn.refusedCalls++
+      }
+    }
+    if (ok && call) turn.progressStep = Math.max(turn.progressStep, step)
     const output = str(s.tool_info?.output) ?? str(s.tool_info?.error?.message) ?? ''
     if (name === 'run_command') {
       start()
@@ -655,39 +627,64 @@ export class AgyProvider implements Provider {
       emit({ type: 'command_completed', itemId: id, command, summary: str(args.toolSummary) ?? command.split('\n')[0].slice(0, 70), cwd, output, exitCode: null, durationMs: Number.isFinite(ms) ? Math.round(ms) : null, status: ok ? 'completed' : 'failed' })
       return
     }
-    if (ok && call?.file && call.old !== undefined) {
-      const now = readOld(call.file)
-      if (typeof now === 'string') {
-        emit({ type: 'file_change', itemId: id, changes: [{ path: call.file, kind: call.old === null ? 'add' : 'update', movePath: null, diff: unifiedDiff(call.old, now) }], status: 'completed' })
-        return
-      }
+    const complete = () => {
+      start()
+      emit({ type: 'tool_completed', itemId: id, ...shapeOf(name, args, st.cwd), ok, output })
     }
-    start()
-    emit({ type: 'tool_completed', itemId: id, ...shapeOf(name, args, st.cwd), ok, output })
+    if (!ok || !call?.file || !call.editPath || call.old === undefined) return complete()
+    const { file, editPath, old } = call
+    const snapshot = () => readEditSnapshot(file)
+    const previous = turn.edits.get(editPath)
+    const edit = (previous ? previous.then(snapshot) : snapshot()).then((now) => {
+      if (typeof now !== 'string' || ((call.passed || name === 'write_to_file' || name === 'write_file' || name === 'edit_file') && old === now)) return complete()
+      if (name === 'edit_file') start()
+      emit({ type: 'file_change', itemId: id, changes: [{ path: file, kind: old === null ? 'add' : 'update', movePath: null, diff: unifiedDiff(old, now) }], status: 'completed' })
+      if (name === 'edit_file') complete()
+    }).finally(() => {
+      if (turn.edits.get(editPath) === edit) turn.edits.delete(editPath)
+    })
+    turn.edits.set(editPath, edit)
   }
 
-  private onResult(st: State, proc: Proc, turn: Turn, r: Json) {
+  private async onResult(st: State, proc: Proc, turn: Turn, r: Json) {
     turn.lines = Math.max(0, turn.lines - 1)
-    if (str(r.response)?.trim()) turn.finalText = r.response.trim()
+    const response = str(r.response)?.trim()
+    if (response && response !== turn.finalText) {
+      if (r.status !== 'ERROR') turn.denied = null
+      turn.finalText = response
+    }
+    // The result lists refusals for the whole process. Count each entry only once.
+    const actions = Array.isArray(r.denied_actions) ? r.denied_actions : null
+    const denied = actions?.slice(actions.length >= proc.denied ? proc.denied : 0) ?? []
+    if (actions) proc.denied = actions.length
+    if (proc.autoReview && denied.length) {
+      const what = denied.map((d: Json) => (str(d) ?? [
+        str(d?.display_name) ?? str(d?.tool_name) ?? str(d?.action),
+        str(d?.target) ?? str(d?.command) ?? str(d?.path),
+      ].filter(Boolean).join(' ')).slice(0, 200)).filter(Boolean).join(', ')
+      // Some refused calls can finish as DONE. Use the last passed step when stdout did not identify every refusal.
+      const refusalStep = denied.length > turn.refusedCalls ? turn.passedStep : turn.refusedStep
+      if (turn.progressStep <= refusalStep) turn.reviewDenial = `Antigravity's permission settings refused: ${what || 'an action'}`
+    }
+    turn.passedStep = turn.refusedStep = turn.progressStep = -1
+    turn.refusedCalls = 0
     if (turn.lines > 0) return
+    if (turn.edits.size) await Promise.all(turn.edits.values())
+    if (st.turn !== turn) return
     if (turn.wrongModel || turn.failure) return this.finish(st, turn, 'failed')
-    if (turn.interrupted) return this.finish(st, turn, 'interrupted', 'interrupted')
     if (r.status === 'ERROR') {
       const said = str(r.error) ?? stderrError(proc.stderr) ?? 'Antigravity reported an error'
       const reason = agyEndReason(said)
-      return this.finish(st, turn, 'failed', reason, `${said}${reason === 'auth' ? ` ${SIGN_IN}` : ''}`)
+      if (reason !== 'error' || !turn.interrupted) return this.finish(st, turn, 'failed', reason, `${said}${reason === 'auth' ? ` ${SIGN_IN}` : ''}`)
     }
+    if (turn.interrupted) return this.finish(st, turn, 'interrupted', 'interrupted')
+    if (turn.denied || turn.reviewDenial) return this.finish(st, turn, 'failed', 'permission_denied')
     // The lead's message came after the model's last request, so it runs next, in this same turn.
     if (st.steer.length) {
-      if (this.signedOut(st, proc)) return this.finish(st, turn, 'failed')
-      turn.lines++
-      proc.child.stdin!.write(JSON.stringify({ event: 'user', message: { content: batch(st.steer.splice(0)) } }) + '\n')
+      void this.write(st, turn, batch(st.steer.splice(0)))
       return
     }
-    // The list covers the whole process, so only its new entries belong to this turn.
-    const denied = Array.isArray(r.denied_actions) ? r.denied_actions.slice(proc.denied) : []
-    proc.denied += denied.length
-    if (!proc.skip && denied.length) {
+    if (!proc.skip && !proc.autoReview && denied.length) {
       const what = denied.map((d: Json) => d?.display_name ?? d?.action).filter(Boolean).join(', ')
       return this.finish(st, turn, 'failed', 'permission_denied', `Antigravity refused ${what || 'an action'} because the BitFrost bridge plugin is not loaded. Run: bitfrostd setup agy`)
     }
@@ -697,10 +694,21 @@ export class AgyProvider implements Provider {
   private finish(st: State, turn: Turn, status: 'completed' | 'interrupted' | 'failed', reason?: EndReason, error?: string) {
     if (st.turn !== turn) return
     st.turn = null
+    st.approvals.turnEnded()
     st.carry.push(...st.steer.splice(0))
     this.dropPending(st.session, 'The turn ended.')
     if (turn.wrongModel) [reason, error] = ['wrong_model', `Antigravity started ${turn.wrongModel} instead of ${st.model}; stopped it`]
     else if (turn.failure) [reason, error] = [turn.failure.reason, turn.failure.error]
+    const denied = turn.denied ?? (status === 'interrupted' ? null : turn.reviewDenial)
+    if (denied) {
+      status = 'failed'
+      if (!reason || ['error', 'end_turn', 'interrupted', 'permission_denied'].includes(reason)) {
+        reason = 'permission_denied'
+        error = denied
+      } else {
+        error = [error, denied].filter(Boolean).join('\n')
+      }
+    }
     const partial = [...turn.texts.values()].join('').trim()
     st.session.push({ type: 'turn_completed', turnId: turn.id, status, reason: reason ?? 'error', finalText: turn.finalText || partial, ...(error ? { error } : {}) })
     const proc = st.proc
@@ -732,41 +740,52 @@ export class AgyProvider implements Provider {
     const input = objectOf(body?.input)
     const st = this.byToken.get(token)
     if (!st || st.dead) return hook === 'PreToolUse' ? deny('Unknown BitFrost task.') : null
-    if (st.proc) st.proc.verified = true
-    // Hooks run before every model request and tool call, so each one rechecks the sign-in.
-    const live = st.turn?.proc ?? st.proc
-    if (live && this.signedOut(st, live)) return hook === 'PreToolUse' ? deny(this.refusal!) : null
     const turn = st.turn
-    if (turn && str(input.modelName) && input.modelName !== 'auto' && input.modelName !== st.model) this.wrongModel(st, turn, input.modelName)
+    const caller = turn?.proc
+    if (!turn || !caller || caller.token !== token || caller.stopping || turn.interrupted || turn.wrongModel || turn.failure) return hook === 'PreToolUse' ? deny('The task was stopped.') : null
+    caller.verified = true
+    if (str(input.modelName) && input.modelName !== 'auto' && input.modelName !== st.model) this.wrongModel(st, turn, input.modelName)
+    if (turn.wrongModel) return hook === 'PreToolUse' ? deny('The task was stopped.') : null
     if (hook === 'PreInvocation') {
-      if (!turn || turn.interrupted || turn.wrongModel || turn.failure || !st.steer.length) return null
+      if (!st.steer.length) return null
       return { injectSteps: [{ userMessage: batch(st.steer.splice(0)) }] }
     }
     if (hook !== 'PreToolUse') return null
-    if (!turn || turn.interrupted || turn.wrongModel || turn.failure) return deny('The task was stopped.')
-    return this.gate(st, input)
+    return this.gate(st, turn, caller, input)
   }
 
-  private gate(st: State, input: Json): Json | Promise<Json> {
+  private async gate(st: State, turn: Turn, caller: Proc, input: Json): Promise<Json> {
     const name = String(input.toolCall?.name ?? '')
     const args = objectOf(input.toolCall?.args)
-    if (DISALLOWED.has(name)) return deny(`BitFrost subagents cannot use ${name}: nested subagents, multi-agent workflows, and runs scheduled outside BitFrost are disabled.`)
+    turn.denied = null
+    const block = (reason: string) => deny(turn.denied = reason)
+    if (DISALLOWED.has(name)) return block(`BitFrost subagents cannot use ${name}: nested subagents, multi-agent workflows, and runs scheduled outside BitFrost are disabled.`)
     if (name === 'ask_question') return this.ask(st, args)
-    if (PERMISSION_TOOLS.has(name)) return deny('BitFrost asks the user itself when an action runs. Call the tool you need directly.')
+    if (PERMISSION_TOOLS.has(name)) return block('BitFrost asks the user itself when an action runs. Call the tool you need directly.')
     const itemId = input.stepIdx != null ? `${str(input.conversationId) ?? st.conversationId}:${input.stepIdx}` : null
-    const file = pathArg(args, st.cwd)
-    const old = FILE_TOOLS.has(name) && file ? readOld(file) : undefined
-    if (itemId) st.calls.set(itemId, { name, args, ...(FILE_TOOLS.has(name) && file ? { file, old } : {}) })
-    if (READ_ONLY.has(name)) return allow()
-    if (name === 'manage_task' && /^(status|list)$/i.test(String(args.Action ?? args.action ?? ''))) return allow()
-    if (name === 'run_command' && readOnlyCommand(String(args.CommandLine ?? ''))) return allow()
-    if (FILE_TOOLS.has(name) && file && inside(file, st.cwd)) return allow()
-    if (!st.canAsk) return deny('This BitFrost task runs without asking, so actions that need approval are refused.')
-    if (st.proc && !st.proc.skip) return deny('Antigravity refuses this here because the BitFrost bridge plugin is out of date or turned off. Run: bitfrostd setup agy')
+    const editing = FILE_TOOLS.has(name)
+    const target = editing || (caller.autoReview && READ_ONLY.has(name)) ? pathArg(args, st.cwd) : undefined
+    const file = editing ? target : undefined
+    const [resolved, workspace] = target ? await Promise.all([realPath(target), st.yolo ? null : (turn.realCwd ??= realPath(st.cwd))]) : [null, null]
+    const editPath = file ? resolved ?? file : undefined
+    const previous = editPath ? turn.edits.get(editPath) : undefined
+    if (previous) await previous
+    const old = file ? await readEditSnapshot(file) : undefined
+    const local = !!target && (st.yolo || insideWorkspace(resolved, workspace))
+    if (st.turn !== turn || caller.stopping || turn.interrupted || turn.wrongModel || turn.failure) return deny('The task was stopped.')
+    const readOnly = (name === 'run_command' && readOnlyCommand(String(args.CommandLine ?? ''))) ||
+      (name === 'manage_task' && /^(status|list)$/i.test(String(args.Action ?? args.action ?? '')))
+    const passed = caller.autoReview && !caller.skip && !local && !readOnly
+    if (itemId) turn.calls.set(itemId, { name, args, passed, ...(file ? { file, editPath, old } : {}) })
+    if (passed) return pass()
+    if (caller.autoReview && caller.skip) return block('The Antigravity review process was launched with unsafe permissions.')
+    if (st.yolo || READ_ONLY.has(name) || local || readOnly) return allow()
+    if (!st.canAsk) return block('This BitFrost task runs without asking, so actions that need approval are refused.')
+    if (!caller.skip) return block('Antigravity refuses this here because the BitFrost bridge plugin is out of date or turned off. Run bitfrostd setup agy')
     const t = toolCallOf(name, args, st.cwd, old)
     const runIn = path.resolve(st.cwd, str(args.Cwd) ?? '.')
     const grantKey = t.kind === 'execute' ? `${grantKeyOf(t)}\0${runIn}` : grantKeyOf(t)
-    if (st.grants.has(grantKey)) return allow()
+    if (st.approvals.take(grantKey)) return allow()
     const action = describeAction(t, runIn)
     const said = str(args.toolSummary)
     const approvalId = randomUUID()
@@ -808,14 +827,24 @@ export class AgyProvider implements Provider {
     return [...this.pending].filter(([, p]) => p.kind === 'approval' && p.session === session).map(([id]) => id)
   }
 
-  resolveApproval(session: Session, approvalId: string, decision: Decision, reason?: string): boolean {
+  resolveApproval(session: Session, approvalId: string, decision: ApprovalDecision, reason?: string): boolean {
     const p = this.pending.get(approvalId)
-    if (!p || p.kind !== 'approval' || p.session !== session) return false
+    const st = this.states.get(session.info.id)
+    if (!st || !p || p.kind !== 'approval' || p.session !== session) return false
     this.pending.delete(approvalId)
-    if (decision === 'allow_session') this.states.get(session.info.id)?.grants.add(p.grantKey)
-    p.resolve(decision === 'deny' ? deny(reason || 'The user denied this.') : allow())
-    session.push({ type: 'approval_resolved', approvalId, decision })
+    if (decision === 'allow_session') st.approvals.task.add(p.grantKey)
+    if (decision === 'defer') st.approvals.deferred.set(approvalId, p.grantKey)
+    const refusal = reason || 'The user denied permission.'
+    if (decision === 'deny' && st.turn) st.turn.denied = refusal
+    const resolved = decision === 'defer' ? 'deny' : decision
+    p.resolve(resolved === 'deny' ? deny(refusal) : allow())
+    session.push({ type: 'approval_resolved', approvalId, decision: resolved })
     return true
+  }
+
+  settleDeferred(session: Session, approvalId: string, decision: Decision): boolean {
+    const st = this.states.get(session.info.id)
+    return st?.session === session && st.approvals.settle(approvalId, decision)
   }
 
   pendingQuestions(session: Session): string[] {

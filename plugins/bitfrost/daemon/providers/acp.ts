@@ -10,11 +10,11 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
-import type { Decision, EndReason, Question } from '../events.ts'
+import type { ApprovalDecision, Decision, EndReason, Question } from '../events.ts'
 import type { HarnessModel, Provider, ProviderCapabilities, SpawnRequest } from '../provider.ts'
 import type { Session } from '../session.ts'
-import { asClaudeTool, blankTool, choicesOf, commandOf, confirmShape, cwdOf, describeAction, exitCodeOf, FILE_KINDS, fileChange } from './acp-shapes.ts'
-import { formContent, globMatch, grantKeyOf, hasInput, isSelect, objectOf, outputOf, permissionOutcome, summaryOf, toQuestion, vendorOf, type ToolCall } from './acp-shapes.ts'
+import { ApprovalGrants, asClaudeTool, blankTool, choicesOf, classifyProviderError, commandOf, confirmShape, cwdOf, describeAction, exitCodeOf, FILE_KINDS, fileChange } from './acp-shapes.ts'
+import { formContent, globMatch, grantKeyOf, grantsFor, hasInput, isSelect, objectOf, outputOf, permissionOutcome, summaryOf, toQuestion, vendorOf, type ToolCall } from './acp-shapes.ts'
 
 type Json = any
 
@@ -39,6 +39,7 @@ export type AcpAgentSpec = {
   loginCommand: string
   optIn: true
   gates: ProviderCapabilities['gates']
+  yolo?: 'gate' | 'mode'
   note: string
 }
 
@@ -62,8 +63,10 @@ export type AcpTurn = {
   items: number
   finalText: string
   tools: Map<string, ToolCall>
+  openTools: Set<string>
   lastUsed: number | null
-  denied: { at: number; reason: string } | null
+  denied: string | null
+  grantedTools: Set<string>
 }
 
 export type AcpState = {
@@ -73,20 +76,23 @@ export type AcpState = {
   model: string
   modelOption: string | null
   canAsk: boolean
+  yolo: boolean
   intro: string | null
   drifted: boolean
   dead: boolean
   turn: AcpTurn | null
   grants: Set<string>
+  approvals: ApprovalGrants
+  pending: Map<string, Pending>
 }
 
 type Turn = AcpTurn
 type State = AcpState
 
 type Pending =
-  | { kind: 'permission'; session: Session; rpcId: number | string; options: Json[]; grantKey: string }
-  | { kind: 'confirm'; session: Session; rpcId: number | string; field: string; yes: Json; no: Json; grantKey: string }
-  | { kind: 'question'; session: Session; rpcId: number | string; questions: Question[]; schema: Json }
+  | { kind: 'permission'; rpcId: number | string; options: Json[]; grantKey: string }
+  | { kind: 'confirm'; rpcId: number | string; field: string; yes: Json; no: Json; grantKey: string }
+  | { kind: 'question'; rpcId: number | string; schema: Json }
 
 export class AcpProvider implements Provider {
   readonly id: string
@@ -109,7 +115,7 @@ export class AcpProvider implements Provider {
   private requests = new Map<number, { session?: Session; resolve: (v: Json) => void; reject: (e: Error) => void }>()
   protected byAcpId = new Map<string, State>()
   protected states = new Map<string, State>()
-  private pending = new Map<string, Pending>()
+  private approvalGrants = new WeakMap<Session, ApprovalGrants>()
   private opening = new Set<Session>()
   private discovering = 0
 
@@ -117,7 +123,7 @@ export class AcpProvider implements Provider {
     this.id = spec.id
     this.displayName = spec.displayName
     if (spec.vendor) this.vendor = spec.vendor
-    this.capabilities = { steer: false, autoReview: false, questions: true, gates: spec.gates }
+    this.capabilities = { steer: false, autoReview: false, questions: true, gates: spec.gates, yolo: !!spec.yolo }
     this.location = launch.bin
     this.spec = spec
     this.launch = launch
@@ -165,20 +171,21 @@ export class AcpProvider implements Provider {
     this.proc = null
     this.ready = null
     this.log(`${this.id}: ${this.launch.bin} ${why}`)
-    this.pending.clear()
     for (const session of this.opening) if (session.info.id) session.detach()
     const states = [...this.states.values()]
     this.states.clear()
     this.byAcpId.clear()
     for (const st of states) {
       st.dead = true
+      st.pending.clear()
       const turn = st.turn
+      if (turn) st.approvals.turnEnded()
       st.turn = null
       st.session.detach()
       if (turn?.cancelled) {
         this.flush(st, turn)
         st.session.push({ type: 'turn_completed', turnId: turn.id, status: turn.wrongModel ? 'failed' : 'interrupted', reason: turn.wrongModel ? 'wrong_model' : 'interrupted', finalText: turn.finalText })
-      } else if (turn) st.session.push({ type: 'session_failed', error: `${this.displayName} ${why}` })
+      } else if (turn) st.session.push({ type: 'session_failed', error: `${this.displayName} ${why}${turn.denied ? `\n${turn.denied}` : ''}` })
     }
     const err = new Error(`${this.displayName} ${why}`)
     for (const r of this.requests.values()) r.reject(err)
@@ -358,6 +365,13 @@ export class AcpProvider implements Provider {
     return picker.id
   }
 
+  private async enableYolo(acpId: string, r: Json, session: Session) {
+    if (this.spec.yolo !== 'mode' || r.modes?.currentModeId === 'yolo' || !r.modes?.availableModes?.some((m: Json) => m.id === 'yolo')) return
+    await this.request('session/set_mode', { sessionId: acpId, modeId: 'yolo' }, session).catch((e) => {
+      this.log(`${this.id}: could not set session mode to yolo: ${e.message}`)
+    })
+  }
+
 
   async spawnSession(session: Session, req: SpawnRequest): Promise<string> {
     this.opening.add(session)
@@ -367,15 +381,18 @@ export class AcpProvider implements Provider {
   private async spawn(session: Session, req: SpawnRequest): Promise<string> {
     await this.start()
     const r = await this.newSession(req.cwd, session)
+    const yolo = this.capabilities.yolo && req.yolo === true
     let modelOption: string | null
     try {
       modelOption = await this.chooseModel(r.sessionId, r, req.model, req.effort, session)
+      if (yolo) await this.enableYolo(r.sessionId, r, session)
     } catch (e) {
       this.dropSession(r.sessionId)
       throw e
     }
     const id = `${this.id}_${randomUUID()}`
     session.info.id = id
+    const approvals = grantsFor(this.approvalGrants, session)
     const st: State = {
       session,
       acpId: r.sessionId,
@@ -383,16 +400,19 @@ export class AcpProvider implements Provider {
       model: req.model,
       modelOption,
       canAsk: !!req.canAskUser,
+      yolo,
       intro: req.developerInstructions ?? null,
       drifted: false,
       dead: false,
       turn: null,
-      grants: new Set(),
+      grants: approvals.task,
+      approvals,
+      pending: new Map(),
     }
     this.states.set(id, st)
     this.byAcpId.set(st.acpId, st)
     session.info.effort = req.effort ?? null
-    session.setNativeRef({ acpSessionId: st.acpId, canAsk: st.canAsk })
+    session.setNativeRef({ acpSessionId: st.acpId, canAsk: st.canAsk, yolo: st.yolo })
     session.acceptInput(req.prompt, 'started')
     this.runTurn(st, req.prompt)
     return id
@@ -417,7 +437,10 @@ export class AcpProvider implements Provider {
     if (!ref?.acpSessionId) throw new Error(`${this.displayName} can't reopen this session: no native session id was saved`)
     const r = await this.request('session/load', { sessionId: ref.acpSessionId, ...this.sessionParams(session.info.cwd) }, session)
     const modelOption = await this.chooseModel(ref.acpSessionId, r, session.info.model, session.info.effort ?? undefined, session)
-    const st: State = { session, acpId: ref.acpSessionId, cwd: session.info.cwd, model: session.info.model, modelOption, canAsk: !!ref.canAsk, intro: null, drifted: false, dead: false, turn: null, grants: new Set() }
+    const yolo = this.capabilities.yolo && ref.yolo === true
+    if (yolo) await this.enableYolo(ref.acpSessionId, r, session)
+    const approvals = grantsFor(this.approvalGrants, session)
+    const st: State = { session, acpId: ref.acpSessionId, cwd: session.info.cwd, model: session.info.model, modelOption, canAsk: !!ref.canAsk, yolo, intro: null, drifted: false, dead: false, turn: null, grants: approvals.task, approvals, pending: new Map() }
     this.states.set(session.info.id, st)
     this.byAcpId.set(st.acpId, st)
   }
@@ -437,11 +460,13 @@ export class AcpProvider implements Provider {
   }
 
   dispose() {
+    this.approvalGrants = new WeakMap()
     for (const st of this.states.values()) st.session.dropInputs()
     this.proc?.kill()
   }
 
   disposeSession(session: Session) {
+    this.approvalGrants.delete(session)
     session.dropInputs()
     const st = this.stateOf(session)
     if (st && !st.dead) {
@@ -460,11 +485,13 @@ export class AcpProvider implements Provider {
   }
 
   protected stateOf(session: Session): State | undefined {
-    return this.states.get(session.info.id)
+    const st = this.states.get(session.info.id)
+    return st?.session === session ? st : undefined
   }
 
   private runTurn(st: State, text: string) {
-    const turn: Turn = { id: `acp_${randomUUID()}`, cancelled: false, wrongModel: null, chunk: null, items: 0, finalText: '', tools: new Map(), lastUsed: null, denied: null }
+    const turn: Turn = { id: `acp_${randomUUID()}`, cancelled: false, wrongModel: null, chunk: null, items: 0, finalText: '', tools: new Map(), openTools: new Set(), lastUsed: null, denied: null, grantedTools: new Set() }
+    st.approvals.turnStarted()
     st.turn = turn
     st.session.push({ type: 'turn_started', turnId: turn.id })
     // ACP has no system prompt, so prepend instructions to the first message.
@@ -498,9 +525,10 @@ export class AcpProvider implements Provider {
   }
 
   protected dropPending(session: Session) {
-    for (const [id, p] of this.pending) {
-      if (p.session !== session) continue
-      this.pending.delete(id)
+    const st = this.stateOf(session)
+    if (!st) return
+    for (const [id, p] of st.pending) {
+      st.pending.delete(id)
       this.reply(p.rpcId, p.kind === 'permission' ? { outcome: { outcome: 'cancelled' } } : { action: 'cancel' })
       if (p.kind !== 'question') session.push({ type: 'approval_resolved', approvalId: id, decision: 'deny' })
     }
@@ -508,19 +536,23 @@ export class AcpProvider implements Provider {
 
   protected endTurn(st: State, turn: Turn, r: Json, error: string | null) {
     if (st.turn !== turn) return
+    this.dropPending(st.session)
+    st.approvals.turnEnded()
     this.flush(st, turn)
     this.endUsage(st, turn, r)
     const stop = r.stopReason
-    const status =
-      turn.wrongModel || (error && !turn.cancelled) ? 'failed'
-      : turn.cancelled || stop === 'cancelled' ? 'interrupted'
-      : stop === 'end_turn' ? 'completed'
-      : 'failed'
-    const denied = stop !== 'end_turn' && !turn.cancelled && !turn.wrongModel && turn.denied && Date.now() - turn.denied.at <= 2000 ? turn.denied : null
-    const reason: EndReason = turn.wrongModel ? 'wrong_model' : turn.cancelled || stop === 'cancelled' ? 'interrupted' : denied ? 'permission_denied' : this.endReason(stop, error)
-    const why = turn.wrongModel
+    const ending = this.endReason(stop, error)
+    const classified = ending !== 'error' && ending !== 'end_turn' && ending !== 'interrupted'
+    const reason: EndReason = turn.wrongModel ? 'wrong_model'
+      : turn.denied && !classified ? 'permission_denied'
+      : !classified && (turn.cancelled || stop === 'cancelled') ? 'interrupted'
+      : ending
+    const status = reason === 'end_turn' ? 'completed' : reason === 'interrupted' ? 'interrupted' : 'failed'
+    let why = turn.wrongModel
       ? `${this.displayName} switched to ${turn.wrongModel} instead of ${st.model}; stopped it`
-      : (denied?.reason ?? error ?? (status === 'failed' ? (STOPS[stop] ?? `it stopped (${stop})`) : null))
+      : reason === 'permission_denied' ? turn.denied
+      : error ?? (status === 'failed' ? (STOPS[stop] ?? `it stopped (${stop})`) : null)
+    if (turn.denied && reason !== 'permission_denied') why = [why, turn.denied].filter(Boolean).join('\n')
     st.turn = null
     st.session.push({ type: 'turn_completed', turnId: turn.id, status, reason, finalText: turn.finalText, ...(why ? { error: why } : {}) })
   }
@@ -533,7 +565,7 @@ export class AcpProvider implements Provider {
   }
 
   protected endReason(stop: string, error: string | null): EndReason {
-    return error ? 'error' : ({ end_turn: 'end_turn', max_tokens: 'max_tokens', max_turn_requests: 'max_requests', refusal: 'refusal' } as Record<string, EndReason>)[stop] ?? 'error'
+    return error ? classifyProviderError(error) : ({ end_turn: 'end_turn', max_tokens: 'max_tokens', max_turn_requests: 'max_requests', refusal: 'refusal' } as Record<string, EndReason>)[stop] ?? 'error'
   }
 
 
@@ -578,7 +610,11 @@ export class AcpProvider implements Provider {
     const open = turn.chunk
     if (open && (open.kind !== kind || (messageId && open.messageId && messageId !== open.messageId))) this.flush(st, turn)
     turn.chunk ??= { kind, messageId, text: '' }
-    if (u.content?.type === 'text') turn.chunk.text += String(u.content.text ?? '')
+    if (u.content?.type === 'text') {
+      const text = String(u.content.text ?? '')
+      if (kind === 'text' && turn.denied && /\S/.test(text)) turn.denied = null
+      turn.chunk.text += text
+    }
     st.session.live = { activity: kind === 'text' ? 'responding' : 'thinking', partialText: kind === 'text' ? turn.chunk.text : turn.finalText || null, updatedAt: Date.now() }
   }
 
@@ -593,8 +629,7 @@ export class AcpProvider implements Provider {
 
   private onToolCall(st: State, turn: Turn, u: Json) {
     const id = String(u.toolCallId)
-    let t = turn.tools.get(id)
-    if (!t) turn.tools.set(id, (t = blankTool()))
+    const t = turn.tools.get(id) ?? this.rememberTool(turn, id, blankTool())
     if (u.kind != null) t.kind = u.kind
     if (u.title != null) t.title = u.title
     if (u.name != null) t.name = u.name
@@ -604,9 +639,19 @@ export class AcpProvider implements Provider {
     if (u.locations != null) t.locations = u.locations
     if (u.status != null) t.status = u.status
     if (t.done) return
-    if (t.status === 'completed' || t.status === 'failed') this.finishTool(st, id, t)
+    if (t.status === 'completed' || t.status === 'failed') {
+      turn.openTools.delete(id)
+      this.finishTool(st, id, t)
+    }
     // Wait for finished file diffs and usable tool inputs; opencode may send only "bash" first.
     else if (!t.started && !FILE_KINDS.has(t.kind) && (t.status === 'in_progress' || hasInput(t))) this.startTool(st, id, t)
+  }
+
+  private rememberTool(turn: Turn, id: string, tool: ToolCall): ToolCall {
+    turn.denied = null
+    turn.tools.set(id, tool)
+    turn.openTools.add(id)
+    return tool
   }
 
   private startTool(st: State, id: string, t: ToolCall) {
@@ -656,11 +701,12 @@ export class AcpProvider implements Provider {
       this.log(`${this.id} asked permission for an unknown session ${p.sessionId}; refusing`)
       return this.reply(rpcId, { outcome: { outcome: 'cancelled' } })
     }
-    if (st.turn?.cancelled) return this.reply(rpcId, { outcome: { outcome: 'cancelled' } })
-    if (!st.canAsk) return this.reply(rpcId, { outcome: permissionOutcome(options, 'deny') })
+    const turn = st.turn
+    if (!turn || turn.cancelled) return this.reply(rpcId, { outcome: { outcome: 'cancelled' } })
     // Merge known inputs because permission requests can omit tool details.
     const call = p.toolCall ?? {}
-    const known = st.turn?.tools.get(String(call.toolCallId))
+    const itemId = call.toolCallId == null ? null : String(call.toolCallId)
+    const known = itemId === null ? undefined : turn.tools.get(itemId)
     const t: ToolCall = {
       ...(known ?? blankTool()),
       kind: call.kind ?? known?.kind ?? 'other',
@@ -670,11 +716,27 @@ export class AcpProvider implements Provider {
       content: call.content?.length ? call.content : (known?.content ?? []),
       locations: call.locations?.length ? call.locations : (known?.locations ?? []),
     }
+    if (!known && itemId !== null) this.rememberTool(turn, itemId, t)
+    if (st.yolo) {
+      const nested = (this.id === 'opencode' || this.id === 'omp') &&
+        ([p.permission, t.name, t.kind, t.rawInput.permission].some((name) => typeof name === 'string' && /^task$/i.test(name)) ||
+          (t.kind !== 'execute' && !t.name && /^task(?:\s|:|$)/i.test(t.title)))
+      if (nested) turn.denied = 'Nested agents are disabled for this BitFrost task.'
+      return this.reply(rpcId, { outcome: permissionOutcome(options, nested ? 'deny' : 'allow') })
+    }
     const grantKey = grantKeyOf(t)
-    if (st.grants.has(grantKey)) return this.reply(rpcId, { outcome: permissionOutcome(options, 'allow') })
+    if (st.approvals.take(grantKey)) {
+      const grantedItem = itemId ?? (turn.openTools.size === 1 ? turn.openTools.values().next().value : undefined)
+      if (this.id === 'omp' && grantedItem !== undefined) turn.grantedTools.add(grantedItem)
+      return this.reply(rpcId, { outcome: permissionOutcome(options, 'allow') })
+    }
+    if (!st.canAsk) {
+      turn.denied = 'This BitFrost task runs without asking, so actions that need approval are refused.'
+      return this.reply(rpcId, { outcome: permissionOutcome(options, 'deny') })
+    }
     const approvalId = randomUUID()
-    this.pending.set(approvalId, { kind: 'permission', session: st.session, rpcId, options, grantKey })
-    st.session.push({ type: 'approval_requested', approvalId, itemId: call.toolCallId ?? null, ...describeAction(t, st.cwd) })
+    st.pending.set(approvalId, { kind: 'permission', rpcId, options, grantKey })
+    st.session.push({ type: 'approval_requested', approvalId, itemId, ...describeAction(t, st.cwd) })
   }
 
   private onElicitation(rpcId: number | string, p: Json) {
@@ -690,7 +752,7 @@ export class AcpProvider implements Provider {
     if (!st.canAsk) return this.reply(rpcId, { action: 'decline' })
     const questions = fields.map(([key, s], i) => toQuestion(key, s, i === 0 ? String(p.message ?? '') : ''))
     const questionId = randomUUID()
-    this.pending.set(questionId, { kind: 'question', session: st.session, rpcId, questions, schema: p.requestedSchema })
+    st.pending.set(questionId, { kind: 'question', rpcId, schema: p.requestedSchema })
     st.session.push({ type: 'question_asked', questionId, questions })
   }
 
@@ -698,53 +760,64 @@ export class AcpProvider implements Provider {
   private onConfirm(st: State, rpcId: number | string, p: Json, c: { field: string; yes: Json; no: Json }) {
     const message = String(p.message ?? '')
     const grantKey = `form:${message}`
-    if (st.grants.has(grantKey)) return this.reply(rpcId, { action: 'accept', content: { [c.field]: c.yes } })
-    if (!st.canAsk) return this.reply(rpcId, { action: 'accept', content: { [c.field]: c.no } })
-    const open = [...(st.turn?.tools ?? [])].filter(([, t]) => !t.done)
-    const named = p.toolCallId ? st.turn?.tools.get(String(p.toolCallId)) : undefined
-    const about: [string, ToolCall] | null = named ? [String(p.toolCallId), named] : open.length === 1 ? open[0] : null
+    if (st.yolo || st.approvals.take(grantKey)) return this.reply(rpcId, { action: 'accept', content: { [c.field]: c.yes } })
+    const turn = st.turn
+    const named = p.toolCallId == null ? undefined : String(p.toolCallId)
+    const itemId = named ?? (turn?.openTools.size === 1 ? turn.openTools.values().next().value : undefined)
+    if (itemId !== undefined && turn?.grantedTools.has(itemId)) return this.reply(rpcId, { action: 'accept', content: { [c.field]: c.yes } })
+    const about = itemId === undefined ? undefined : turn?.tools.get(itemId)
+    if (turn && named !== undefined && !turn.tools.has(named)) this.rememberTool(turn, named, blankTool())
+    if (!st.canAsk) {
+      if (turn) turn.denied = 'This BitFrost task runs without asking, so actions that need approval are refused.'
+      return this.reply(rpcId, { action: 'accept', content: { [c.field]: c.no } })
+    }
     const [first, ...rest] = message.split('\n')
     let action
     if (about) {
-      const d = describeAction(about[1], st.cwd)
+      const d = describeAction(about, st.cwd)
       action = { ...d, detail: `It asks: ${message}\n${d.detail}` }
     } else {
       action = { kind: 'permissions' as const, title: `go ahead with "${first}"`, detail: [...rest, `In ${st.cwd}`].filter(Boolean).join('\n') }
     }
     const approvalId = randomUUID()
-    this.pending.set(approvalId, { kind: 'confirm', session: st.session, rpcId, ...c, grantKey })
-    st.session.push({ type: 'approval_requested', approvalId, itemId: about?.[0] ?? null, ...action })
+    st.pending.set(approvalId, { kind: 'confirm', rpcId, ...c, grantKey })
+    st.session.push({ type: 'approval_requested', approvalId, itemId: itemId ?? null, ...action })
   }
 
   pendingApprovals(session: Session): string[] {
-    return [...this.pending].filter(([, p]) => p.kind !== 'question' && p.session === session).map(([id]) => id)
+    return [...(this.stateOf(session)?.pending ?? [])].filter(([, p]) => p.kind !== 'question').map(([id]) => id)
   }
 
-  // Keep task grants here: the app's "always" option allows more than this exact action.
-  resolveApproval(session: Session, approvalId: string, decision: Decision, reason?: string): boolean {
-    const p = this.pending.get(approvalId)
-    if (!p || p.kind === 'question' || p.session !== session) return false
-    this.pending.delete(approvalId)
-    if (decision === 'allow_session') this.stateOf(session)?.grants.add(p.grantKey)
-    if (p.kind === 'permission') this.reply(p.rpcId, { outcome: permissionOutcome(p.options, decision) })
-    else this.reply(p.rpcId, { action: 'accept', content: { [p.field]: decision === 'deny' ? p.no : p.yes } })
-    if (decision === 'deny') {
-      const turn = this.stateOf(session)?.turn
-      if (turn) turn.denied = { at: Date.now(), reason: reason || 'The user denied permission.' }
-    }
-    if (decision === 'deny' && reason) this.log(`${this.id}: denied ${approvalId}; ACP has no place for the reason: ${reason}`)
-    session.push({ type: 'approval_resolved', approvalId, decision })
+  // Keep task grants local because the app grants broader access.
+  resolveApproval(session: Session, approvalId: string, decision: ApprovalDecision, reason?: string): boolean {
+    const st = this.stateOf(session)
+    const p = st?.pending.get(approvalId)
+    if (!st || !p || p.kind === 'question') return false
+    st.pending.delete(approvalId)
+    const answer = decision === 'defer' ? 'deny' : decision
+    if (decision === 'allow_session') st.grants.add(p.grantKey)
+    if (decision === 'defer') st.approvals.deferred.set(approvalId, p.grantKey)
+    if (decision === 'deny' && st.turn) st.turn.denied = reason || 'The user denied permission.'
+    if (p.kind === 'permission') this.reply(p.rpcId, { outcome: permissionOutcome(p.options, answer) })
+    else this.reply(p.rpcId, { action: 'accept', content: { [p.field]: answer === 'deny' ? p.no : p.yes } })
+    if (answer === 'deny' && reason) this.log(`${this.id}: denied ${approvalId}. ACP has no place for the reason: ${reason}`)
+    session.push({ type: 'approval_resolved', approvalId, decision: answer })
     return true
   }
 
+  settleDeferred(session: Session, approvalId: string, decision: Decision): boolean {
+    return this.approvalGrants.get(session)?.settle(approvalId, decision) ?? false
+  }
+
   pendingQuestions(session: Session): string[] {
-    return [...this.pending].filter(([, p]) => p.kind === 'question' && p.session === session).map(([id]) => id)
+    return [...(this.stateOf(session)?.pending ?? [])].filter(([, p]) => p.kind === 'question').map(([id]) => id)
   }
 
   async answerQuestion(session: Session, questionId: string, answers: Record<string, string[]> | null, defer: boolean): Promise<boolean> {
-    const p = this.pending.get(questionId)
-    if (!p || p.kind !== 'question' || p.session !== session) return false
-    this.pending.delete(questionId)
+    const st = this.stateOf(session)
+    const p = st?.pending.get(questionId)
+    if (!st || !p || p.kind !== 'question') return false
+    st.pending.delete(questionId)
     const content = defer ? null : formContent(p.schema, answers)
     this.reply(p.rpcId, content ? { action: 'accept', content } : { action: 'decline' })
     session.push({ type: 'question_answered', questionId, how: defer ? 'deferred' : 'answered' })

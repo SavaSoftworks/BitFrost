@@ -3,17 +3,20 @@
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { FEATURES, CLAUDE_MODELS, askFeature, availableFeatures, claudeModelId, claudeModels, findFeature, optionsFor, pendingFeatures, type Feature, type Question } from '../features.ts'
+import { FEATURES, CLAUDE_MODELS, askFeature, availableFeatures, claudeModelId, claudeModels, findFeature, optionsFor, pendingFeatures, shows, type Feature, type Question } from '../features.ts'
 import { PROVIDERS } from '../providers/index.ts'
 import { TEST_SETTINGS, useTestSettings } from './fixtures/settings.ts'
 
 const handback = findFeature('handback')!
+const autoMode = findFeature('auto-mode')!
 
 test('pendingFeatures asks for missing keys, but never re-asks a declined setting', () => {
   assert.deepEqual(pendingFeatures({}), FEATURES)
   assert.deepEqual(pendingFeatures({ providers: {} }), FEATURES)
   assert.deepEqual(pendingFeatures({ handback: { enabled: false } }, '0.9.1'), [])
   assert.deepEqual(pendingFeatures({ handback: { enabled: true, model: 'sonnet' } }, '0.9.1'), [])
+  assert.deepEqual(pendingFeatures({ handback: { enabled: false } }, '0.9.3'), [autoMode])
+  assert.deepEqual(pendingFeatures({ handback: { enabled: false }, autoMode: {} }, '0.9.3'), [])
   // Presence, rather than truthiness, decides whether a setting has been answered.
   assert.deepEqual(pendingFeatures({ handback: null }, '0.9.1'), [])
   for (const config of [undefined, null, false, 'bad', []]) assert.deepEqual(pendingFeatures(config), FEATURES)
@@ -24,6 +27,7 @@ test('version gating leaves future fixture settings for the upgrade, regardless 
   assert.deepEqual(availableFeatures('0.9.0'), [])
   assert.deepEqual(availableFeatures('0.9.1'), [handback])
   assert.deepEqual(pendingFeatures({ handback: { enabled: false }, settingsUpToDate: true }, '0.9.2'), TEST_SETTINGS)
+  assert.deepEqual(availableFeatures('0.9.3'), [handback, autoMode, ...TEST_SETTINGS])
 })
 
 test('feature ids and keys are unique and ids do not collide with any provider', () => {
@@ -38,7 +42,7 @@ test('feature ids and keys are unique and ids do not collide with any provider',
 
 test('every registered choice has non-empty, unique options and a valid default', async () => {
   for (const feature of FEATURES) {
-    for (const q of feature.questions) {
+    for (const q of [...feature.questions, ...(feature.more ?? [])]) {
       if (q.type !== 'choice') continue
       const options = await optionsFor(q, { config: {}, answers: { enabled: true } })
       assert.ok(options.length > 0, `${feature.id}.${q.key}`)
@@ -50,8 +54,13 @@ test('every registered choice has non-empty, unique options and a valid default'
 })
 
 test('Claude family options resolve to model ids and unknown strings pass through', () => {
+  assert.deepEqual(CLAUDE_MODELS, [
+    { family: 'haiku', label: 'Haiku 5.5', id: 'claude-haiku-5-5' },
+    { family: 'sonnet', label: 'Sonnet 5.5', id: 'claude-sonnet-5-5' },
+    { family: 'opus', label: 'Opus 5.5', id: 'claude-opus-5-5' },
+    { family: 'fable', label: 'Fable 5.2', id: 'claude-fable-5-2' },
+  ])
   assert.deepEqual(claudeModels(), CLAUDE_MODELS.map((m) => ({ value: m.family, label: m.label })))
-  assert.ok(CLAUDE_MODELS.length > 0)
   for (const model of CLAUDE_MODELS) {
     assert.equal(claudeModelId(model.family), model.id)
     assert.equal(claudeModelId(model.id), model.id)
@@ -84,6 +93,34 @@ test('enabling handback asks the model next and keeps its family in the answers'
   })
   assert.deepEqual(asked, ['enabled', 'model'])
   assert.deepEqual(answer, { enabled: true, model: 'opus', effort: 'low' })
+})
+
+test('shows checks membership when the visibility condition uses in', () => {
+  const when = { key: 'method', in: ['review', 'yolo'] }
+  assert.equal(shows(when, { method: 'yolo' }), true)
+  assert.equal(shows(when, { method: 'orchestrator' }), false)
+  assert.equal(shows(when, {}), false)
+})
+
+test('Auto mode asks for a review model in Review model and YOLO mode', async () => {
+  for (const method of ['review', 'yolo', 'orchestrator']) {
+    const asked: string[] = []
+    const answer = await askFeature(autoMode, {}, async (q, options) => {
+      asked.push(q.key)
+      if (q.key === 'method') {
+        assert.equal(q.default, 'review')
+        assert.deepEqual(options.map((o) => [o.value, o.label]), [
+          ['review', 'Review model'], ['yolo', 'YOLO mode'], ['orchestrator', 'Ask the orchestrator'],
+        ])
+        return method
+      }
+      assert.deepEqual(options, claudeModels())
+      assert.equal(q.default, 'sonnet')
+      return 'fable'
+    })
+    assert.deepEqual(asked, method === 'orchestrator' ? ['method'] : ['method', 'model'])
+    assert.deepEqual(answer, { method, model: method === 'orchestrator' ? 'sonnet' : 'fable', effort: 'low' })
+  }
 })
 
 test('optionsFor supports static and async contextual options and ignores confirms', async () => {

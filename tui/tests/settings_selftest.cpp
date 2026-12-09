@@ -194,7 +194,16 @@ namespace bf {
             {"id":"first","title":"First","items":[
                 {"key":"show","label":"Show extra","type":"bool","value":false,"group":"General"},
                 {"key":"extra","label":"Extra option","type":"text","value":"visible","group":"General",
-                 "visibleWhen":{"key":"show","equals":true}}
+                 "visibleWhen":{"key":"show","equals":true}},
+                {"key":"method","label":"Method","type":"choice","value":"manual","group":"General",
+                 "options":[{"value":"manual","label":"Manual"},{"value":"review","label":"Review"},
+                            {"value":"yolo","label":"YOLO"}]},
+                {"key":"effort","label":"Review effort","type":"choice","slider":true,"value":"low",
+                 "group":"General","visibleWhen":{"key":"method","in":["review","yolo"]},
+                 "options":[{"value":"low","label":"Low"},{"value":"medium","label":"medium"},
+                            {"value":"high","label":"High"},{"value":"xhigh","label":"XHigh"},
+                            {"value":"max","label":"Maximum"}]},
+                {"key":"note","label":"Note","type":"text","value":"draft","group":"General"}
             ]},
             {"id":"second","title":"Second","items":[
                 {"key":"other","label":"Other value","type":"text","value":"second","group":"Other"}
@@ -212,11 +221,13 @@ namespace bf {
         app.render(grid);
         require(screen_text().find("Extra option") == std::string::npos, "Initially hidden settings are absent");
         app.input({Key::Enter, {}});
+        // Reopening Settings can retain the previous item index.
+        app.input({Key::Home, {}});
         app.input({Key::Enter, {}});
         pump();
         app.render(grid);
         require(
-            screen_text().find("Extra option") != std::string::npos,
+            written["key"].str() == "show" && screen_text().find("Extra option") != std::string::npos,
             "Saving a visibility condition refreshes cached rows"
         );
         app.input({Key::Back, {}});
@@ -244,13 +255,195 @@ namespace bf {
             screen_text().find("Extra option") != std::string::npos,
             "Mouse section changes refresh cached settings"
         );
-        std::get<Json::Array>(std::get<Json::Array>(fixture["sections"].value)[0]["items"].value)[0]["value"] = false;
-        app.receive(Json::object({{"method", "settings.updated"}, {"params", Json::Object{}}}));
-        pump();
-        app.render(grid);
+        auto &conditional_items =
+            std::get<Json::Array>(std::get<Json::Array>(fixture["sections"].value)[0]["items"].value);
+        auto refresh = [&] {
+            app.receive(Json::object({{"method", "settings.updated"}, {"params", Json::Object{}}}));
+            pump();
+            app.render(grid);
+        };
+        conditional_items[0]["value"] = false;
+        refresh();
         require(
             screen_text().find("Extra option") == std::string::npos,
             "External settings refresh invalidates cached visibility"
         );
+        require(screen_text().find("Review effort") == std::string::npos, "An unmatched membership hides the slider");
+        app.input({Key::Enter, {}});
+        app.input({Key::Down, {}});
+        app.input({Key::Enter, {}});
+        conditional_items[0]["value"] = true;
+        refresh();
+        require(
+            app.focused() == Focus::Popup && screen_text().find("Manual") != std::string::npos,
+            "A choice popup follows its key when a row appears above it"
+        );
+        conditional_items[0]["value"] = false;
+        refresh();
+        app.input({Key::Down, {}});
+        app.input({Key::Enter, {}});
+        pump();
+        app.render(grid);
+        require(
+            written["value"].str() == "review" &&
+                screen_text().find("Review effort: ●─○─○─○─○ Low") != std::string::npos,
+            "A matching membership reveals a slider with ordered stops, a current marker and an option label"
+        );
+        app.input({Key::Down, {}});
+        app.input({Key::Enter, {}});
+        app.set_controller(identify_gamepad("DualSense", 0x054c));
+        app.render(grid);
+        require(
+            app.focused() == Focus::Slider &&
+                screen_text().find("A/D, Left/Right • D-pad/L-Stick Adjust") != std::string::npos &&
+                screen_text().find("Enter/E • Cross or Esc/Q • Circle Close") != std::string::npos,
+            "The slider editor displays keyboard and controller hints"
+        );
+        app.input({Key::Tab, {}});
+        app.render(grid);
+        require(
+            screen_text().find("A/D, Left/Right") != std::string::npos &&
+                screen_text().find("First / Last stop") != std::string::npos,
+            "Slider controls show A/D, arrows and endpoint shortcuts"
+        );
+        app.input({Key::Tab, {}});
+        app.set_controller(std::nullopt);
+        app.input({Key::Left, {}});
+        require(pending.empty(), "Left at the first stop keeps the current value");
+        app.input({Key::Right, {}});
+        app.render(grid);
+        require(
+            screen_text().find("○─●─○─○─○ medium") != std::string::npos,
+            "The first Right moves the knob before any reply"
+        );
+        app.input({Key::Right, {}});
+        app.render(grid);
+        require(
+            pending.size() == 1 && pending.front()["params"]["value"].str() == "medium" &&
+                screen_text().find("○─○─●─○─○ High") != std::string::npos,
+            "The second Right moves the knob without sending another write in flight"
+        );
+        Json first_write = pending.front();
+        pending.pop_front();
+        conditional_items[3]["value"] = "medium";
+        app.receive(
+            Json::object({{"id", first_write["id"]}, {"result", Json::object({{"revision", "after-medium"}})}})
+        );
+        require(
+            pending.size() == 1 && pending.front()["method"].str() == "settings.set" &&
+                pending.front()["params"]["value"].str() == "high" &&
+                pending.front()["params"]["revision"].str() == "after-medium",
+            "The first reply sends the queued stop using its new revision"
+        );
+        Json second_write = pending.front();
+        pending.pop_front();
+        app.receive(Json::object({{"id", second_write["id"]}, {"error", Json::object({{"message", "Rejected"}})}}));
+        app.render(grid);
+        require(
+            screen_text().find("○─●─○─○─○ medium") != std::string::npos && pending.empty(),
+            "A slider write error restores the saved stop and clears the queued target"
+        );
+        app.input({Key::Enter, {}});
+        Grid narrow(53, 16);
+        app.render(narrow);
+        std::string narrow_text;
+        for (const Cell &cell : narrow.cells) {
+            narrow_text += cell.glyph;
+        }
+        require(
+            narrow_text.find("○●○○○ medium") != std::string::npos,
+            "The narrow Review effort row uses compact stops and shows the full label"
+        );
+        app.input({Key::Enter, {}});
+        conditional_items[0]["value"] = true;
+        refresh();
+        require(
+            app.focused() == Focus::Slider && screen_text().find("○─●─○─○─○ medium") != std::string::npos,
+            "The slider follows its key when a row appears"
+        );
+        conditional_items[0]["value"] = false;
+        refresh();
+        auto adjust = [&](Key key, const char *value) {
+            app.input({key, {}});
+            require(
+                pending.size() == 1 && pending.front()["method"].str() == "settings.set" &&
+                    pending.front()["params"]["key"].str() == "effort" &&
+                    pending.front()["params"]["value"].str() == value,
+                "Slider arrows immediately write the adjacent option"
+            );
+            pump();
+            require(app.focused() == Focus::Slider, "A slider write keeps the editor open");
+        };
+        adjust(Key::Home, "low");
+        for (const char *value : {"medium", "high", "xhigh", "max"}) {
+            adjust(Key::Right, value);
+        }
+        app.input({Key::Right, {}});
+        require(pending.empty(), "Right at the last stop keeps the current value");
+        conditional_items[3]["value"] = "unknown";
+        refresh();
+        adjust(Key::Left, "max");
+        conditional_items[3]["value"] = "unknown";
+        refresh();
+        adjust(Key::Right, "low");
+        adjust(Key::End, "max");
+        app.input({Key::Enter, {}});
+        require(app.focused() == Focus::List && pending.empty(), "Enter closes the slider without another write");
+        app.input({Key::Enter, {}});
+        app.input({Key::Back, {}});
+        require(app.focused() == Focus::List && pending.empty(), "Back closes the slider without another write");
+        app.input({Key::Up, {}});
+        app.input({Key::Left, {}});
+        require(app.focused() == Focus::Sidebar, "Left continues to go back from an ordinary setting row");
+
+        conditional_items[2]["value"] = "yolo";
+        app.receive(Json::object({{"method", "settings.updated"}, {"params", Json::Object{}}}));
+        pump();
+        app.render(grid);
+        require(
+            screen_text().find("Review effort") != std::string::npos,
+            "Another matching value keeps the slider visible"
+        );
+        app.input({Key::Enter, {}});
+        app.input({Key::Down, {}});
+        app.input({Key::Enter, {}});
+        require(app.focused() == Focus::Slider, "The slider can be reopened after a settings refresh");
+        conditional_items[2]["value"] = "manual";
+        app.receive(Json::object({{"method", "settings.updated"}, {"params", Json::Object{}}}));
+        pump();
+        app.render(grid);
+        require(
+            app.focused() == Focus::List && screen_text().find("Review effort") == std::string::npos,
+            "A refresh closes a slider whose visibility condition stops matching"
+        );
+        conditional_items[2]["value"] = "review";
+        conditional_items[3]["options"] = Json::parse(R"([{"value":"max","label":"Maximum"}])");
+        refresh();
+        app.input({Key::End, {}});
+        app.input({Key::Enter, {}});
+        conditional_items[0]["value"] = true;
+        refresh();
+        app.input({Key::Text, " edit"});
+        app.input({Key::Enter, {}});
+        pump();
+        require(
+            written["key"].str() == "note" && written["value"].str() == "draft edit",
+            "The inline editor retains its draft and setting key when an earlier row appears"
+        );
+        app.input({Key::Up, {}});
+        app.input({Key::Enter, {}});
+        app.render(grid);
+        require(
+            app.focused() == Focus::Slider && screen_text().find("● Maximum") != std::string::npos,
+            "A single option renders one selected stop"
+        );
+        app.input({Key::Left, {}});
+        app.input({Key::Right, {}});
+        require(pending.empty(), "A single option has no adjacent stop");
+        conditional_items[3]["options"] = Json::Array{};
+        refresh();
+        require(app.focused() == Focus::List, "A slider closes when its options become empty");
+        app.input({Key::Enter, {}});
+        require(app.focused() == Focus::Popup && pending.empty(), "An empty slider falls back to the choice popup");
     }
 }

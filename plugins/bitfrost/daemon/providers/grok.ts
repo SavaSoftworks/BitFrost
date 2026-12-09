@@ -11,11 +11,11 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { Decision, EndReason, Question } from '../events.ts'
+import type { ApprovalDecision, EndReason, Question } from '../events.ts'
 import type { HarnessModel, ProviderEnv, ProviderFactory } from '../provider.ts'
 import type { Session } from '../session.ts'
 import { AcpProvider, type AcpLaunch, type AcpOptions, type AcpState, type AcpTurn } from './acp.ts'
-import { blankTool, describeAction, grantKeyOf, inside, objectOf } from './acp-shapes.ts'
+import { blankTool, describeAction, grantKeyOf, insideWorkspace, objectOf } from './acp-shapes.ts'
 
 type Json = any
 
@@ -27,7 +27,7 @@ const deny = (reason: string) => ({ decision: 'deny', reason })
 const allow = () => ({ decision: 'allow' })
 const count = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0
 
-type HookPending = { session: Session; grantKey: string; resolve: (reply: Json) => void }
+type HookPending = { session: Session; turn: AcpTurn; itemId: string | null; grantKey: string; resolve: (reply: Json) => void }
 type NativeQuestion = { session: Session; rpcId: string | number; questions: Question[] }
 type Usage = { seen: Set<string>; total?: Json; stop?: string }
 
@@ -70,9 +70,10 @@ export class GrokProvider extends AcpProvider {
   private hooks = new Map<string, HookPending>()
   private questions = new Map<string, NativeQuestion>()
   private usage = new WeakMap<AcpTurn, Usage>()
+  private deniedItems = new WeakMap<AcpTurn, string>()
 
   constructor(launch: AcpLaunch, opts: AcpOptions & { token: string; watch?: string[]; relocate?: () => string | null }) {
-    super({ id: 'grok', displayName: 'Grok Build', vendor: 'xAI', binary: 'grok', args: [], loginCommand: 'grok login', optIn: true, gates: 'all', note: '' }, launch, opts)
+    super({ id: 'grok', displayName: 'Grok Build', vendor: 'xAI', binary: 'grok', args: [], loginCommand: 'grok login', optIn: true, gates: 'all', yolo: 'gate', note: '' }, launch, opts)
     this.token = opts.token
     this.watch = opts.watch ?? [launch.bin]
     this.relocate = opts.relocate
@@ -135,7 +136,11 @@ export class GrokProvider extends AcpProvider {
     const u = p.update
     const meta = u?._meta?.['x.ai/tool']
     if (u && meta) p = { ...p, update: { ...u, name: u.name ?? meta.name, kind: u.kind ?? (meta.kind === 'write' ? 'edit' : meta.kind) } }
+    const turn = this.byAcpId.get(p.sessionId)?.turn
+    const itemId = turn && this.deniedItems.get(turn)
+    const denied = itemId && u?.toolCallId === itemId ? turn?.denied : null
     super.onUpdate(p)
+    if (turn && denied) turn.denied = denied
   }
 
   private usageOf(turn: AcpTurn): Usage {
@@ -166,6 +171,7 @@ export class GrokProvider extends AcpProvider {
     const st = this.byAcpId.get(msg.params?.sessionId)
     const input = msg.params?.questions
     if (!st?.turn || st.turn.cancelled || !st.canAsk || !Array.isArray(input) || !input.length) return this.reply(msg.id, { outcome: 'skip_interview' })
+    st.turn.denied = null
     const questions: Question[] = input.map((q: Json, i: number) => ({ id: `q${i}`, header: q.header ?? `Question ${i + 1}`, question: String(q.question ?? ''), options: (q.options ?? []).map((o: Json) => ({ label: String(o.label), description: String(o.description ?? '') })), allowOther: true, secret: false }))
     const questionId = randomUUID()
     this.questions.set(questionId, { session: st.session, rpcId: msg.id, questions })
@@ -175,42 +181,62 @@ export class GrokProvider extends AcpProvider {
   async bridge(token: string, payload: Json): Promise<Json> {
     if (token !== this.token) return deny('Unknown BitFrost process.')
     const st = this.byAcpId.get(payload?.sessionId)
-    if (!st?.turn || st.dead || st.turn.cancelled) return deny('This BitFrost task is stopped or unknown.')
-    if (payload.hookEventName !== 'pre_tool_use' || payload.toolInputTruncated) return deny('BitFrost could not verify the complete tool call.')
+    const turn = st?.turn
+    if (!st || !turn || st.dead || turn.cancelled) return deny('This BitFrost task is stopped or unknown.')
+    const itemId = typeof payload.toolUseId === 'string' ? payload.toolUseId : null
+    turn.denied = null
+    this.deniedItems.delete(turn)
+    const block = (reason: string) => this.denyHook(turn, itemId, reason)
+    if (payload.hookEventName !== 'pre_tool_use' || payload.toolInputTruncated) return block('BitFrost could not verify the complete tool call.')
     const name = String(payload.toolName ?? '')
     const tool = normalize(name)
     const input = objectOf(payload.toolInput)
     if (READ_TOOLS.has(tool)) return allow()
-    if (/agent|workflow|schedul|cron|loop|goal|task/.test(tool)) return deny(`BitFrost subagents cannot use ${name}: nested subagents and scheduled runs are disabled.`)
-    if (tool === 'askuserquestion') return st.canAsk ? allow() : deny('This BitFrost task cannot ask questions.')
+    if (/agent|workflow|schedul|cron|loop|goal|task/.test(tool)) return block(`BitFrost subagents cannot use ${name}: nested subagents and scheduled runs are disabled.`)
+    if (tool === 'askuserquestion') return st.canAsk ? allow() : block('This BitFrost task cannot ask questions.')
+    if (st.yolo) return allow()
     const file = input.file_path ?? input.path ?? input.filePath
     const cwd = typeof payload.cwd === 'string' ? path.resolve(st.cwd, payload.cwd) : st.cwd
-    if (FILE_TOOLS.has(tool) && typeof file === 'string' && inside(path.resolve(cwd, file), st.cwd) && (!input.edits || Array.isArray(input.edits) && input.edits.every((e: Json) => !e.file_path && !e.path && !e.filePath))) return allow()
+    if (FILE_TOOLS.has(tool) && typeof file === 'string' && (!input.edits || Array.isArray(input.edits) && input.edits.every((e: Json) => !e.file_path && !e.path && !e.filePath))) {
+      const local = await insideWorkspace(path.resolve(cwd, file), st.cwd)
+      if (st.turn !== turn || turn.cancelled || st.dead) return deny('This BitFrost task is stopped or unknown.')
+      if (local) return allow()
+    }
     const command = input.command ?? input.cmd
     const kind = tool === 'runterminalcommand' || tool === 'bash' ? 'execute' : FILE_TOOLS.has(tool) ? 'edit' : tool === 'webfetch' ? 'fetch' : 'other'
     if (kind === 'execute' && typeof command === 'string' && grokReadOnlyCommand(command)) return allow()
-    if (!st.canAsk) return deny('This BitFrost task runs without asking, so actions that need approval are refused.')
+    if (!st.canAsk) return block('This BitFrost task runs without asking, so actions that need approval are refused.')
     const t = { ...blankTool(), kind, name, title: name, rawInput: canonical({ ...input, ...(typeof file === 'string' ? { file_path: path.resolve(cwd, file) } : {}) }) }
     const grantKey = kind === 'execute' ? `${grantKeyOf(t)}\0${cwd}` : grantKeyOf(t)
-    if (st.grants.has(grantKey)) return allow()
+    if (st.approvals.take(grantKey)) return allow()
     const approvalId = randomUUID()
     const action = describeAction(t, cwd)
     return new Promise((resolve) => {
-      this.hooks.set(approvalId, { session: st.session, resolve, grantKey })
-      st.session.push({ type: 'approval_requested', approvalId, itemId: payload.toolUseId ?? null, ...action, title: action.title.replaceAll('`', '') })
+      this.hooks.set(approvalId, { session: st.session, turn, itemId, resolve, grantKey })
+      st.session.push({ type: 'approval_requested', approvalId, itemId, ...action, title: action.title.replaceAll('`', '') })
     })
   }
 
   pendingApprovals(session: Session): string[] { return [...super.pendingApprovals(session), ...[...this.hooks].filter(([, p]) => p.session === session).map(([id]) => id)] }
 
-  resolveApproval(session: Session, id: string, decision: Decision, reason?: string): boolean {
+  private denyHook(turn: AcpTurn, itemId: string | null, reason: string) {
+    turn.denied = reason
+    if (itemId) this.deniedItems.set(turn, itemId)
+    else this.deniedItems.delete(turn)
+    return deny(reason)
+  }
+
+  resolveApproval(session: Session, id: string, decision: ApprovalDecision, reason?: string): boolean {
     const p = this.hooks.get(id)
     if (!p) return super.resolveApproval(session, id, decision, reason)
-    if (p.session !== session) return false
+    const st = this.stateOf(session)
+    if (p.session !== session || !st || st.turn !== p.turn) return false
     this.hooks.delete(id)
-    if (decision === 'allow_session') this.stateOf(session)?.grants.add(p.grantKey)
-    p.resolve(decision === 'deny' ? deny(reason || 'The user denied permission.') : allow())
-    session.push({ type: 'approval_resolved', approvalId: id, decision })
+    if (decision === 'allow_session') st.approvals.task.add(p.grantKey)
+    if (decision === 'defer') st.approvals.deferred.set(id, p.grantKey)
+    const refusal = reason || 'The user denied permission.'
+    p.resolve(decision === 'deny' ? this.denyHook(p.turn, p.itemId, refusal) : decision === 'defer' ? deny(refusal) : allow())
+    session.push({ type: 'approval_resolved', approvalId: id, decision: decision === 'defer' ? 'deny' : decision })
     return true
   }
 
@@ -229,7 +255,11 @@ export class GrokProvider extends AcpProvider {
   }
 
   protected dropPending(session: Session) {
-    for (const [id, p] of this.hooks) if (p.session === session) this.resolveApproval(session, id, 'deny', 'The task was stopped.')
+    for (const [id, p] of this.hooks) if (p.session === session) {
+      this.hooks.delete(id)
+      p.resolve(deny('The task was stopped.'))
+      session.push({ type: 'approval_resolved', approvalId: id, decision: 'deny' })
+    }
     for (const [id, p] of this.questions) if (p.session === session) {
       this.questions.delete(id)
       this.reply(p.rpcId, { outcome: 'skip_interview' })

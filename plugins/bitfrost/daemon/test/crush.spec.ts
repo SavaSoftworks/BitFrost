@@ -7,7 +7,7 @@
 // Tests for CrushProvider. fake-crush.mjs stands in for "crush server", playing a
 // scenario from fixtures/crush/; real-probe.json is a real Crush 0.98.1 run.
 // The hook script runs for real against a small stand-in for the helper's bridge.
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
@@ -17,6 +17,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { CrushProvider, HOOK_MATCHER, HOOK_SCRIPT, crushProvider, readOnlyCommand, resolveCrush, type CrushOptions } from '../providers/crush.ts'
 import { Session } from '../session.ts'
+import { assistantMessage, hook, permission, question, textPart } from './fixtures/crush/approvals.ts'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const FAKE = path.join(HERE, 'fake-crush.mjs')
@@ -73,9 +74,9 @@ async function fake(fixture: string, opts: Partial<CrushOptions> = {}, dir = fs.
   }
 }
 
-async function spawn(run: Run, { effort, canAskUser = true, model = MODEL }: { effort?: string; canAskUser?: boolean; model?: string } = {}): Promise<Session> {
+async function spawn(run: Run, { effort, canAskUser = true, model = MODEL, yolo }: { effort?: string; canAskUser?: boolean; model?: string; yolo?: boolean } = {}): Promise<Session> {
   const session = new Session({ id: '', harness: 'crush', agent: 'test', model, cwd: run.cwd, state: 'running' })
-  await run.provider.spawnSession(session, { model, effort, cwd: run.cwd, prompt: 'List the files.', developerInstructions: INSTRUCTIONS, canAskUser })
+  await run.provider.spawnSession(session, { model, effort, cwd: run.cwd, prompt: 'List the files.', developerInstructions: INSTRUCTIONS, canAskUser, yolo })
   return session
 }
 
@@ -145,7 +146,7 @@ test('a turn streams text, asks before a command and an edit, reports usage and 
     assert.match(session.info.id, /^crush_/)
     assert.strictEqual(session.info.effort, 'low')
     const dataDir = path.join(run.dir, 'data', session.info.id)
-    assert.deepStrictEqual(session.nativeRef, { dataDir, crushSessionId: 'ses_1', canAsk: true })
+    assert.deepStrictEqual(session.nativeRef, { dataDir, crushSessionId: 'ses_1', canAsk: true, yolo: false })
 
     const command = await asked(session, 1)
     assert.deepStrictEqual(
@@ -280,6 +281,168 @@ test('a task that cannot ask is refused anything that needs approval, without as
   }
 })
 
+function scenarioFile(t: TestContext, turns: unknown[][]) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bfcrush-scenario-'))
+  const { config } = JSON.parse(fs.readFileSync(path.join(FIXTURES, 'deny.json'), 'utf8'))
+  const file = path.join(dir, 'scenario.json')
+  fs.writeFileSync(file, JSON.stringify({ config, turns, sessions: { ses_1: { id: 'ses_1' } } }))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  return file
+}
+
+test('Crush clears a denial after new text or a new tool call', async (t) => {
+  const next = { type: 'tool_call', data: { id: 'next', name: 'ls', input: '{}', finished: true } }
+  const run = await fake(scenarioFile(t, [
+    [assistantMessage('a', textPart('Before.')), hook, assistantMessage('a', textPart('Before. After.')), { complete: {} }],
+    [permission('a'), assistantMessage('b', next), { complete: {} }],
+    [assistantMessage('c', textPart('Before.')), hook, assistantMessage('c', textPart('Before.')), { complete: { message_id: 'c', text: 'Before.', error: 'Aborted' } }],
+  ]))
+  try {
+    const session = await spawn(run)
+    for (const n of [1, 2, 3]) {
+      if (n > 1) await run.provider.sendInput(session, 'Continue.')
+      const approval = await asked(session, n)
+      assert.ok(run.provider.resolveApproval(session, approval.approvalId, 'deny', 'Review blocked this.'))
+      await done(session, n)
+      const end = all(session, 'turn_completed').at(-1)
+      assert.deepEqual([end.status, end.reason, end.error], n < 3
+        ? ['completed', 'end_turn', undefined]
+        : ['failed', 'permission_denied', 'Review blocked this.'])
+    }
+  } finally { await run.stop() }
+})
+
+test('a Crush rate limit wins over the denial', async (t) => {
+  const run = await fake(scenarioFile(t, [[permission('read'), { complete: { error: '429 Too many requests', cancelled: true } }]]))
+  try {
+    const session = await spawn(run)
+    const { approvalId } = await asked(session, 1)
+    assert.ok(run.provider.resolveApproval(session, approvalId, 'deny', 'Review blocked the read.'))
+    await done(session)
+    const end = find(session, 'turn_completed')
+    assert.deepEqual([end.status, end.reason, end.error], ['failed', 'rate_limited', '429 Too many requests\nReview blocked the read.'])
+  } finally { await run.stop() }
+})
+
+test('Crush keeps ID-less requests pending independently', async (t) => {
+  const request = (id: string) => ({ ...permission(id).permission, tool_call_id: undefined })
+  const event = (type: string, payload: object) => ({ emit: { type, payload: { type: 'created', payload } } })
+  const run = await fake(scenarioFile(t, [[
+    event('permission_request', request('first')),
+    event('permission_request', request('second')),
+    event('permission_notification', { granted: true }),
+    assistantMessage('after', textPart('After the notification.')),
+    { waitCancel: true },
+  ]]))
+  try {
+    const session = await spawn(run)
+    const first = await asked(session, 1)
+    const second = await asked(session, 2)
+    await until('notification processed', () => !!find(session, 'text') || (run.provider as any).stateOf(session).turn.msgs.has('after'))
+    assert.deepEqual(run.provider.pendingApprovals(session), [first.approvalId, second.approvalId])
+    for (const { approvalId } of [second, first]) assert.ok(run.provider.resolveApproval(session, approvalId, 'allow'))
+    await until('both requests answered', () => calls(run, 'POST', '/permissions/grant').length === 2)
+    assert.deepEqual(calls(run, 'POST', '/permissions/grant').map((e) => e.body.permission.id), ['second', 'first'])
+    assert.equal(await session.stop(run.provider, 'host'), 'graceful')
+  } finally { await run.stop() }
+})
+
+for (const hookFirst of [false, true]) {
+  test(`Crush reuses a deferred write from ${hookFirst ? 'the hook at the permission service' : 'the permission service at the hook'}`, async (t) => {
+    const service = { permission: { ...permission('write').permission, tool_name: 'write', params: { file_path: '$CWD/notes.txt', new_content: 'Notes.' } } }
+    const [initial, retry] = hookFirst ? [hook, service] : [service, hook]
+    const run = await fake(scenarioFile(t, [[initial, { waitCancel: true }], [retry, { complete: {} }]]))
+    try {
+      const session = await spawn(run)
+      const { approvalId } = await asked(session, 1)
+      assert.ok(run.provider.resolveApproval(session, approvalId, 'defer'))
+      assert.equal(await session.stop(run.provider, 'host'), 'graceful')
+      assert.ok(run.provider.settleDeferred(session, approvalId, 'allow'))
+      await run.provider.sendInput(session, 'Retry the write.')
+      await done(session, 2)
+      assert.equal(all(session, 'approval_requested').length, 1)
+      assert.equal(calls(run, 'POST', '/permissions/grant')[0].body.action, hookFirst ? 'allow' : 'deny')
+      assert.equal(run.log().find((e) => e.hook).decision, hookFirst ? 'deny' : 'allow')
+    } finally { await run.stop() }
+  })
+}
+
+for (const viaHook of [false, true]) {
+  for (const decision of ['allow', 'allow_session', 'deny'] as const) {
+    test(`Crush ${viaHook ? 'hook' : 'permission service'} defer settles as ${decision}`, async (t) => {
+      const action = (id: string) => viaHook ? hook : permission(id)
+      const run = await fake(scenarioFile(t, [
+        [action('initial'), { waitCancel: true }],
+        [action('retry'), action('again'), { complete: {} }],
+      ]))
+      try {
+        const session = await spawn(run)
+        const { approvalId: id } = await asked(session, 1)
+        assert.ok(run.provider.resolveApproval(session, id, 'defer', 'Review this action.'))
+        assert.deepEqual([find(session, 'approval_resolved').approvalId, find(session, 'approval_resolved').decision], [id, 'deny'])
+        assert.equal(await session.stop(run.provider, 'host'), 'graceful')
+        const end = find(session, 'turn_completed')
+        assert.deepEqual([end.status, end.reason, end.error], ['interrupted', 'interrupted', undefined])
+        assert.ok(!run.provider.settleDeferred(new Session({ ...session.info }), id, decision))
+        assert.ok(run.provider.settleDeferred(session, id, decision))
+        assert.ok(!run.provider.settleDeferred(session, id, decision))
+        await run.provider.sendInput(session, 'Try again.')
+        const remaining = decision === 'allow_session' ? 0 : decision === 'allow' ? 1 : 2
+        for (let i = 0; i < remaining; i++) {
+          const retry = await asked(session, i + 2)
+          assert.ok(run.provider.resolveApproval(session, retry.approvalId, 'deny'))
+        }
+        await done(session, 2)
+        const hooks = run.log().filter((entry) => entry.hook)
+        const answers = viaHook ? hooks.map((entry) => entry.decision) : calls(run, 'POST', '/permissions/grant').map((entry) => entry.body.action)
+        assert.deepEqual(answers, ['deny', decision === 'deny' ? 'deny' : 'allow', decision === 'allow_session' ? 'allow' : 'deny'])
+        if (viaHook) assert.equal(hooks[0].reason, 'Review this action.')
+      } finally { await run.stop() }
+    })
+  }
+}
+
+test('Crush defer refuses the call and leaves the turn outcome to the daemon', async (t) => {
+  const run = await fake(scenarioFile(t, [[permission('initial'), { complete: {} }]]))
+  try {
+    const session = await spawn(run)
+    const { approvalId: id } = await asked(session, 1)
+    assert.ok(run.provider.resolveApproval(session, id, 'defer', 'Review this action.'))
+    await done(session)
+    const end = find(session, 'turn_completed')
+    assert.deepEqual([end.status, end.reason, end.error], ['completed', 'end_turn', undefined])
+    assert.deepEqual(calls(run, 'POST', '/permissions/grant').map((entry) => entry.body.action), ['deny'])
+    run.provider.disposeSession(session)
+    assert.ok(!run.provider.settleDeferred(session, id, 'allow'))
+  } finally { await run.stop() }
+})
+
+test('Crush yolo answers at both gates, survives attachment and keeps questions', async (t) => {
+  const run = await fake(scenarioFile(t, [[permission('first'), hook, question, { complete: {} }]]))
+  try {
+    const session = await spawn(run, { yolo: true })
+    const answerQuestion = async (n: number) => {
+      await until('question', () => run.provider.pendingQuestions(session).length === 1)
+      const [id] = run.provider.pendingQuestions(session)
+      assert.ok(await run.provider.answerQuestion(session, id, { color: ['Blue'] }, false))
+      await done(session, n)
+    }
+    await answerQuestion(1)
+    assert.equal(run.provider.capabilities.yolo, true)
+    assert.equal((session.nativeRef as any).yolo, true)
+    run.provider.disposeSession(session)
+    await run.provider.attach(session, session.nativeRef)
+    await run.provider.sendInput(session, 'Continue.')
+    await answerQuestion(2)
+    assert.equal(all(session, 'approval_requested').length, 0)
+    assert.deepEqual(calls(run, 'POST', '/permissions/grant').map((entry) => entry.body.action), ['allow', 'allow'])
+    assert.deepEqual(run.log().filter((entry) => entry.hook).map((entry) => entry.decision), ['allow', 'allow'])
+    const regular = await spawn(run)
+    await asked(regular, 1)
+    assert.equal(await regular.stop(run.provider, 'host'), 'graceful')
+  } finally { await run.stop() }
+})
+
 test('stopping a turn cancels it in Crush and withdraws its open approval', async () => {
   const run = await fake('interrupt.json')
   try {
@@ -376,6 +539,26 @@ test('a finish reason that arrives just after run_complete still counts', async 
   } finally {
     await run.stop()
   }
+})
+
+test('stopping Crush during the settle window preserves the completed run', async (t) => {
+  const run = await fake(scenarioFile(t, [[{ complete: { text: 'Finished.' } }]]))
+  try {
+    const provider = run.provider as any
+    const onEvent = provider.onEvent.bind(provider)
+    let stopped: ReturnType<Session['stop']> | undefined
+    provider.onEvent = (state: any, ev: any) => {
+      onEvent(state, ev)
+      if (ev.type === 'run_complete' && state.turn?.ending) stopped = state.session.stop(run.provider, 'host')
+    }
+    const session = await spawn(run)
+    await done(session)
+    assert.ok(stopped)
+    assert.equal(await stopped, 'graceful')
+    const end = find(session, 'turn_completed')
+    assert.deepEqual([end.status, end.reason, end.finalText], ['completed', 'end_turn', 'Finished.'])
+    assert.deepEqual(calls(run, 'POST', '/cancel'), [])
+  } finally { await run.stop() }
 })
 
 test("Crush's questions reach the lead agent and the answers go back by choice id", async () => {

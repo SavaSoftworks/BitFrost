@@ -11,13 +11,55 @@ import os from 'node:os'
 import path, { dirname } from 'node:path'
 import { createInterface } from 'node:readline'
 import { randomUUID } from 'node:crypto'
-import type { AgentEventBody, Decision, EndReason, FileChange, Question } from '../events.ts'
+import type { AgentEventBody, ApprovalDecision, Decision, EndReason, FileChange, Question } from '../events.ts'
 import type { HarnessModel, Provider, ProviderEnv, ProviderFactory, SpawnRequest } from '../provider.ts'
 import type { Session } from '../session.ts'
+import { ApprovalGrants, classifyProviderError } from './acp-shapes.ts'
 
 type Json = any
 
 export type CodexSpawn = SpawnRequest & { sandbox?: 'read-only' | 'workspace-write' | 'danger-full-access' }
+
+type ApprovalKind = 'command' | 'file_change' | 'permissions'
+type Approval = { rpcId: number | string; kind: ApprovalKind; params: Json; session: Session; grantKey: string | null }
+type Grants = { approvals: ApprovalGrants; unkeyed: Set<string> }
+type ApprovalTurn = { id: string; denied: string | null; interrupted: boolean; seen: Set<string>; approvalItems: Map<string, Json> }
+
+function threadSettings(yolo: boolean, canAsk: boolean, autoReview: boolean, sandbox: CodexSpawn['sandbox'], effort?: string | null) {
+  const ask = canAsk && !yolo
+  return {
+    sandbox: yolo ? 'danger-full-access' : sandbox ?? 'workspace-write',
+    approvalPolicy: ask ? 'on-request' : 'never',
+    ...(ask ? { approvalsReviewer: autoReview ? 'auto_review' : 'user' } : {}),
+    config: {
+      ...(effort ? { model_reasoning_effort: effort } : {}),
+      ...(yolo ? { 'features.multi_agent': false, 'features.multi_agent_v2': false, 'features.goals': false } : {}),
+      // Allow questions outside plan mode.
+      ...(canAsk ? { 'features.default_mode_request_user_input': true } : {}),
+    },
+  }
+}
+
+function canonical(value: Json): Json {
+  if (Array.isArray(value)) return value.map(canonical)
+  if (!value || typeof value !== 'object') return value
+  return Object.fromEntries(Object.keys(value).sort().map((key) => [key, canonical(value[key])]))
+}
+
+function approvalGrantKey(kind: ApprovalKind, p: Json, cwd: string, item?: Json): string | null {
+  const scope = [kind, p.environmentId ?? item?.environmentId ?? null, p.cwd ?? item?.cwd ?? cwd]
+  if (kind === 'command') {
+    if (p.kind === 'humanCommand') return null
+    if (p.networkApprovalContext) return JSON.stringify([...scope, 'network', canonical(p.networkApprovalContext)])
+    const command = p.command ?? item?.command
+    return command ? JSON.stringify([...scope, 'exec', command, canonical(p.additionalPermissions)]) : null
+  }
+  if (kind === 'permissions') return p.permissions ? JSON.stringify([...scope, canonical(p.permissions)]) : null
+  const changes: Json[] | undefined = item?.changes
+  if (!changes?.length || changes.some((c) => typeof c.path !== 'string' || !c.path)) return null
+  const files = changes.map((c) => JSON.stringify([c.path, c.kind?.type, c.kind?.movePath ?? c.kind?.move_path]))
+  return JSON.stringify([...scope, p.grantRoot ?? null, files.sort()])
+}
 
 // Decode a single quoted or escaped shell word; return null for multiple words.
 function shellWord(text: string): string | null {
@@ -71,12 +113,13 @@ export function describeCommand(actions: Json[] | undefined, command: string): s
 }
 
 const KNOWN_ITEMS = new Set(['agentMessage', 'reasoning', 'commandExecution', 'fileChange', 'mcpToolCall', 'webSearch', 'dynamicToolCall', 'userMessage'])
+const TOOL_ITEMS = new Set(['commandExecution', 'fileChange', 'mcpToolCall', 'webSearch', 'dynamicToolCall', 'imageGeneration', 'imageView', 'collabAgentToolCall'])
 
 export class CodexAdapter implements Provider {
   readonly id = 'codex'
   readonly displayName = 'Codex'
   readonly vendor = 'OpenAI'
-  readonly capabilities = { steer: true, autoReview: true, questions: true, gates: 'all' as const }
+  readonly capabilities = { steer: true, autoReview: true, questions: true, yolo: true, gates: 'all' as const }
   readonly location: string
   private proc: ChildProcess | null = null
   private ready: Promise<void> | null = null
@@ -91,7 +134,9 @@ export class CodexAdapter implements Provider {
   private starting = new Set<Session>()
   private interruptedStarts = new Set<Session>()
   private turnText = new Map<string, string>()
-  private approvals = new Map<string, { rpcId: number | string; method: string; params: Json; session: Session }>()
+  private approvals = new Map<string, Approval>()
+  private grants = new WeakMap<Session, Grants>()
+  private approvalTurns = new Map<Session, ApprovalTurn>()
   private questions = new Map<string, { rpcId: number | string; questions: Question[]; session: Session }>()
   private autoReview = new Set<string>()
   private bin: string
@@ -142,6 +187,8 @@ export class CodexAdapter implements Provider {
         this.resumeNeeded.clear()
         this.autoReview.clear()
         this.approvals.clear()
+        for (const s of this.approvalTurns.keys()) this.grants.get(s)?.approvals.turnEnded()
+        this.approvalTurns.clear()
         this.questions.clear()
         for (const s of sessions) {
           s.detach()
@@ -229,28 +276,23 @@ export class CodexAdapter implements Provider {
 
   async spawnSession(session: Session, req: CodexSpawn): Promise<string> {
     await this.start()
+    const yolo = !!req.yolo
+    const canAskUser = !!req.canAskUser
+    const autoReview = !!req.autoReview && !yolo
+    const settings = threadSettings(yolo, canAskUser, autoReview, req.sandbox, req.effort)
     const r = await this.request('thread/start', {
       model: req.model,
       cwd: req.cwd,
-      sandbox: req.sandbox ?? 'workspace-write',
-      // Ask the user before leaving the sandbox only when the host can ask.
-      approvalPolicy: req.canAskUser ? 'on-request' : 'never',
-      ...(req.canAskUser ? { approvalsReviewer: req.autoReview ? 'auto_review' : 'user' } : {}),
-      // Persistent threads can be resumed after the daemon restarts.
+      ...settings,
       ephemeral: !!req.ephemeral,
-      config: {
-        ...(req.effort ? { model_reasoning_effort: req.effort } : {}),
-        // Enable questions outside plan mode, where Codex disables them by default.
-        ...(req.canAskUser ? { 'features.default_mode_request_user_input': true } : {}),
-      },
       developerInstructions: req.developerInstructions,
     })
     const threadId: string = r.thread.id
     session.info.id = threadId
     this.sessions.set(threadId, session)
-    if (req.autoReview) this.autoReview.add(threadId)
+    if (autoReview) this.autoReview.add(threadId)
     session.info.effort = req.effort ?? null
-    session.setNativeRef({ threadId, canAskUser: !!req.canAskUser, autoReview: !!req.autoReview, sandbox: req.sandbox ?? 'workspace-write', ephemeral: !!req.ephemeral })
+    session.setNativeRef({ threadId, canAskUser, autoReview, yolo, sandbox: settings.sandbox, ephemeral: !!req.ephemeral })
     this.archived.set(threadId, false)
     this.watchTurns(session)
     session.acceptInput(req.prompt, 'started')
@@ -300,7 +342,11 @@ export class CodexAdapter implements Provider {
         if (session.activeTurnId === expected && !/\b(?:turn|expectedTurnId)\b.*\b(?:ended|completed|mismatch|not found|no active|not active)\b/i.test((e as Error).message)) throw e
         // The turn just ended; let its own turn/completed arrive before calling it failed.
         for (let waited = 0; session.activeTurnId === expected && waited < 2000; waited += 50) await new Promise((r) => setTimeout(r, 50))
-        if (session.activeTurnId === expected) session.push({ type: 'turn_completed', turnId: expected, status: 'failed', reason: 'error', error: (e as Error).message, finalText: session.live?.partialText ?? '' })
+        if (session.activeTurnId === expected) {
+          this.grants.get(session)?.approvals.turnEnded()
+          this.approvalTurns.delete(session)
+          session.push({ type: 'turn_completed', turnId: expected, status: 'failed', reason: 'error', error: (e as Error).message, finalText: session.live?.partialText ?? '' })
+        }
       }
     }
     const reviewer = this.autoReview.has(session.info.id) ? { approvalsReviewer: 'auto_review' } : {}
@@ -310,7 +356,7 @@ export class CodexAdapter implements Provider {
       if (this.sessions.get(session.info.id) !== session) throw new Error('Codex session stopped')
       if (this.resumeNeeded.has(session.info.id)) await this.resumeThread(session, session.nativeRef)
       const r = await this.request('turn/start', { threadId: session.info.id, input, ...reviewer })
-      if (r?.turn?.id && !session.hasTurnStarted(r.turn.id)) session.push({ type: 'turn_started', turnId: r.turn.id })
+      if (r?.turn?.id && !session.hasTurnStarted(r.turn.id)) this.startTurn(session, r.turn.id)
       if (this.interruptedStarts.delete(session)) void this.interrupt(session).catch(() => {})
       return 'started'
     } finally { this.starting.delete(session) }
@@ -330,16 +376,18 @@ export class CodexAdapter implements Provider {
     } catch (e) { throw new Error(`Codex can't reopen this session: ${(e as Error).message}`) }
     this.sessions.set(ref.threadId, session)
     this.watchTurns(session)
-    if (ref.autoReview) this.autoReview.add(session.info.id)
+    if (ref.autoReview && !ref.yolo) this.autoReview.add(session.info.id)
   }
 
   private async resumeThread(session: Session, ref: Json) {
-    await this.request('thread/resume', { threadId: ref.threadId, cwd: session.info.cwd, model: session.info.model, sandbox: ref.sandbox ?? 'workspace-write', approvalPolicy: ref.canAskUser ? 'on-request' : 'never', ...(ref.canAskUser ? { approvalsReviewer: ref.autoReview ? 'auto_review' : 'user' } : {}), config: { ...(session.info.effort ? { model_reasoning_effort: session.info.effort } : {}), ...(ref.canAskUser ? { 'features.default_mode_request_user_input': true } : {}) } })
+    await this.request('thread/resume', { threadId: ref.threadId, cwd: session.info.cwd, model: session.info.model,
+      ...threadSettings(!!ref.yolo, !!ref.canAskUser, !!ref.autoReview, ref.sandbox, session.info.effort) })
     this.resumeNeeded.delete(ref.threadId)
   }
 
   // Codex changes reviewers at the next turn; the plugin reviews until then.
   setAutoMode(session: Session) {
+    if (session.nativeRef?.yolo) return
     this.autoReview.add(session.info.id)
     session.setNativeRef({ ...session.nativeRef, autoReview: true })
   }
@@ -348,6 +396,8 @@ export class CodexAdapter implements Provider {
 
   async interrupt(session: Session): Promise<void> {
     if (this.starting.has(session) && !session.activeTurnId) this.interruptedStarts.add(session)
+    const turn = this.approvalTurns.get(session)
+    if (turn) turn.interrupted = true
     for (const id of this.pendingApprovals(session)) this.resolveApproval(session, id, 'deny')
     for (const [id, q] of this.questions) if (q.session === session) {
       this.questions.delete(id)
@@ -359,6 +409,7 @@ export class CodexAdapter implements Provider {
 
   dispose() {
     for (const session of this.sessions.values()) session.dropInputs()
+    this.grants = new WeakMap()
     this.proc?.kill()
   }
 
@@ -367,6 +418,9 @@ export class CodexAdapter implements Provider {
     session.dropInputs()
     for (const [id, p] of this.pending) if (p.threadId === session.info.id && p.method !== 'thread/archive') { this.pending.delete(id); p.reject(new Error('Codex session stopped')) }
     if (this.proc) void this.interrupt(session).catch(() => {})
+    this.grants.get(session)?.approvals.turnEnded()
+    this.grants.delete(session)
+    this.approvalTurns.delete(session)
     for (const [id, a] of this.approvals) if (a.session === session) this.approvals.delete(id)
     for (const [id, q] of this.questions) if (q.session === session) this.questions.delete(id)
     if (this.sessions.get(session.info.id) === session) this.sessions.delete(session.info.id)
@@ -394,6 +448,7 @@ export class CodexAdapter implements Provider {
     const p = msg.params ?? {}
     const session = p.threadId ? this.sessions.get(p.threadId) : undefined
     if (session && msg.method === 'item/tool/requestUserInput') {
+      this.noteTool(this.approvalTurns.get(session), p.itemId)
       const questionId = randomUUID()
       const questions: Question[] = (p.questions ?? []).map((q: Json) => ({
         id: q.id,
@@ -416,24 +471,36 @@ export class CodexAdapter implements Provider {
       this.log(`codex asked ${msg.method}; not handled, refusing`)
       return this.send({ id: msg.id, error: { code: -32601, message: 'bitfrost does not handle this request' } })
     }
+    const turn = this.approvalTurns.get(session)
+    this.noteTool(turn, p.itemId)
+    const item = turn?.approvalItems.get(p.itemId)
+    const changes: Json[] | undefined = item?.changes
+    const command: string | undefined = p.command ?? item?.command
+    const network = p.networkApprovalContext
+    const grantKey = approvalGrantKey(kind, p, session.info.cwd, item)
+    const approval: Approval = { rpcId: msg.id, kind, params: p, session, grantKey }
+    if (session.nativeRef?.yolo) return this.replyApproval(approval, 'allow')
+    const grants = this.grants.get(session)
+    if (grantKey !== null && grants?.approvals.take(grantKey)) return this.replyApproval(approval, 'allow')
     const approvalId = randomUUID()
-    this.approvals.set(approvalId, { rpcId: msg.id, method: msg.method, params: p, session })
+    this.approvals.set(approvalId, approval)
     const access = (perms: Json) =>
       [perms?.network ? 'network access' : null, perms?.fileSystem ? `file access (${JSON.stringify(perms.fileSystem).slice(0, 200)})` : null]
         .filter(Boolean)
         .join(' and ')
     const title =
-      kind === 'command' ? `run \`${unwrapShell(p.command ?? '(unknown command)')}\``
+      kind === 'command' ? network ? `access ${network.host ?? 'the network'}` : `run \`${unwrapShell(command ?? '(unknown command)')}\``
       : kind === 'file_change' ? (p.grantRoot ? `write files under ${p.grantRoot}` : 'change files outside its sandbox')
       : `get ${access(p.permissions) || 'extra permissions'}`
     const detail = [
       p.reason ? `Reason: ${p.reason}` : null,
       kind === 'command' && p.additionalPermissions ? `Needs ${access(p.additionalPermissions) || 'extra permissions'}.` : null,
+      changes?.length ? changes.map((c) => c.path).join('\n') : null,
       p.cwd ? `In ${p.cwd}` : null,
     ]
       .filter(Boolean)
       .join('\n')
-    const tool = kind === 'command' && p.command ? { tool: 'Bash', input: { command: unwrapShell(p.command) } } : {}
+    const tool = kind === 'command' && command && !network ? { tool: 'Bash', input: { command: unwrapShell(command) } } : {}
     session.push({ type: 'approval_requested', approvalId, itemId: p.itemId ?? null, kind, title, detail, ...tool })
   }
 
@@ -460,33 +527,70 @@ export class CodexAdapter implements Provider {
     return [...this.approvals].filter(([, a]) => a.session === session).map(([id]) => id)
   }
 
-  // Codex approval replies cannot carry a denial reason.
-  resolveApproval(session: Session, approvalId: string, decision: Decision, _reason?: string): boolean {
+  resolveApproval(session: Session, approvalId: string, decision: ApprovalDecision, reason?: string): boolean {
     const a = this.approvals.get(approvalId)
     if (!a || a.session !== session) return false
     this.approvals.delete(approvalId)
+    if (decision === 'defer') {
+      let grants = this.grants.get(session)
+      if (!grants) this.grants.set(session, grants = { approvals: new ApprovalGrants(), unkeyed: new Set() })
+      if (a.grantKey === null) grants.unkeyed.add(approvalId)
+      else grants.approvals.deferred.set(approvalId, a.grantKey)
+    } else if (decision === 'deny') {
+      const turn = this.approvalTurns.get(session)
+      if (turn && !turn.interrupted && (!a.params.turnId || a.params.turnId === turn.id)) turn.denied = reason || 'The user denied permission.'
+    }
+    const resolved = decision === 'defer' ? 'deny' : decision
+    this.replyApproval(a, resolved)
+    session.push({ type: 'approval_resolved', approvalId, decision: resolved })
+    return true
+  }
+
+  settleDeferred(session: Session, approvalId: string, decision: Decision): boolean {
+    const grants = this.grants.get(session)
+    if (!grants || grants.unkeyed.delete(approvalId)) return false
+    return grants.approvals.settle(approvalId, decision)
+  }
+
+  // Codex approval replies have no denial reason field.
+  private replyApproval(a: Approval, decision: Decision) {
     let result: Json
-    if (a.method === 'item/permissions/requestApproval') {
+    if (a.kind === 'permissions') {
       const granted = Object.fromEntries(Object.entries(a.params.permissions ?? {}).filter(([, v]) => v != null))
       result = decision === 'deny' ? { permissions: {}, scope: 'turn' } : { permissions: granted, scope: decision === 'allow_session' ? 'session' : 'turn' }
     } else {
       result = { decision: decision === 'allow' ? 'accept' : decision === 'allow_session' ? 'acceptForSession' : 'decline' }
     }
     this.send({ id: a.rpcId, result })
-    session.push({ type: 'approval_resolved', approvalId, decision })
-    return true
+  }
+
+  private startTurn(session: Session, id: string, ext?: Record<string, unknown>) {
+    this.grants.get(session)?.approvals.turnStarted()
+    this.approvalTurns.set(session, { id, denied: null, interrupted: false, seen: new Set(), approvalItems: new Map() })
+    session.push({ type: 'turn_started', turnId: id }, ext)
+  }
+
+  private noteTool(turn: ApprovalTurn | undefined, itemId: string | undefined) {
+    if (!turn || (itemId && turn.seen.has(itemId))) return
+    if (itemId) turn.seen.add(itemId)
+    turn.denied = null
   }
 
   private onNotification(method: string, p: Json) {
     const session = p.threadId ? this.sessions.get(p.threadId) : undefined
     if (!session) return
     const item = p.item
-    const emit = (body: AgentEventBody) => session.push(body, { codex: { method } })
+    const active = this.approvalTurns.get(session)
+    const turn = !p.turnId || p.turnId === active?.id ? active : undefined
+    const ext = { codex: { method } }
+    const emit = (body: AgentEventBody) => session.push(body, ext)
     switch (method) {
       case 'turn/started':
-        if (!session.hasTurnStarted(p.turn.id)) emit({ type: 'turn_started', turnId: p.turn.id })
+        if (!session.hasTurnStarted(p.turn.id)) this.startTurn(session, p.turn.id, ext)
         return
       case 'item/started':
+        if (TOOL_ITEMS.has(item.type)) this.noteTool(turn, item.id)
+        if (item.type === 'fileChange' || item.type === 'commandExecution') turn?.approvalItems.set(item.id, item)
         if (item.type === 'commandExecution')
           emit({
             type: 'command_started',
@@ -497,6 +601,8 @@ export class CodexAdapter implements Provider {
           })
         return
       case 'item/completed':
+        if (TOOL_ITEMS.has(item.type) || (item.type === 'agentMessage' && item.text?.trim())) this.noteTool(turn, item.id)
+        turn?.approvalItems.delete(item.id)
         return this.onItemCompleted(session, p.turnId, item, emit)
       case 'item/autoApprovalReview/completed': {
         const a = p.action ?? {}
@@ -517,12 +623,27 @@ export class CodexAdapter implements Provider {
         return
       }
       case 'item/agentMessage/delta':
+        if (turn && p.delta?.trim()) {
+          if (p.itemId) turn.seen.add(p.itemId)
+          turn.denied = null
+        }
         session.live = { activity: 'responding', partialText: (session.live?.partialText ?? '') + (p.delta ?? ''), updatedAt: Date.now() }
         return
       case 'turn/completed': {
         const t = p.turn
-        const status = t.status === 'interrupted' ? 'interrupted' : t.status === 'failed' ? 'failed' : 'completed'
-        emit({ type: 'turn_completed', turnId: t.id, status, reason: codexEndReason(status, t.error), finalText: this.turnText.get(t.id) ?? session.live?.partialText ?? '', error: errorText(t.error?.message) })
+        const ended = active?.id === t.id ? active : undefined
+        if (ended) {
+          this.grants.get(session)?.approvals.turnEnded()
+          this.approvalTurns.delete(session)
+        }
+        const denied = ended?.denied
+        const classified = t.error || t.status === 'failed' ? codexEndReason('failed', t.error) : 'error'
+        const specific = classified !== 'error' && classified !== 'permission_denied'
+        const status = denied || specific ? 'failed' : ended?.interrupted || t.status === 'interrupted' ? 'interrupted' : t.status === 'failed' ? 'failed' : 'completed'
+        const reason = specific ? classified : denied ? 'permission_denied' : codexEndReason(status, t.error)
+        const reported = errorText(t.error?.message)
+        const error = denied ? specific ? [reported, denied].filter(Boolean).join('\n') : denied : reported
+        emit({ type: 'turn_completed', turnId: t.id, status, reason, finalText: this.turnText.get(t.id) ?? session.live?.partialText ?? '', error })
         this.turnText.delete(t.id)
         return
       }
@@ -615,7 +736,7 @@ export function codexEndReason(status: string, error: Json): EndReason {
   if (/\b(?:denials|permission[ _-]?denied)\b/.test(message)) return 'permission_denied'
   if (/\b(?:max[ _-]?requests|max[ _-]?turn[ _-]?requests)\b/.test(message)) return 'max_requests'
   if (/\b(?:refusal|cyberpolicy|misalignmentpolicy)\b/.test(message)) return 'refusal'
-  return 'error'
+  return classifyProviderError(message)
 }
 
 function errorText(raw: string | undefined): string | undefined {

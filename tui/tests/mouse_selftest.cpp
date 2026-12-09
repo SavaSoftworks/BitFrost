@@ -208,6 +208,100 @@ namespace bf {
             "Mouse opt-out ignores mouse actions"
         );
 
+        std::vector<Json> slider_requests;
+        App settings([&](const Json &request) { slider_requests.push_back(request); }, false);
+        settings.input({Key::Down, {}});
+        settings.input({Key::Enter, {}});
+        require(slider_requests.size() == 1, "Opening Settings requests its sections");
+        Json settings_fixture = Json::parse(R"({"revision":"initial","sections":[
+            {"id":"handback","title":"Handback","items":[
+                {"key":"handback.effort","group":"Handback","label":"Effort","type":"choice","slider":true,
+                 "value":"low","options":[{"value":"low","label":"Low"},{"value":"medium","label":"Medium"},
+                                            {"value":"high","label":"High"}]}
+            ]}
+        ]})");
+        settings.receive(Json::object({{"id", slider_requests.front()["id"]}, {"result", settings_fixture}}));
+        Grid settings_grid(43, 20);
+        settings.render(settings_grid);
+        auto row_with = [&](std::string_view label, int first_row = 0) {
+            for (int y = first_row; y < settings_grid.height; ++y) {
+                std::string row;
+                for (int x = 0; x < settings_grid.width; ++x) {
+                    row += settings_grid.cells[size_t(y * settings_grid.width + x)].glyph;
+                }
+                if (row.find(label) != std::string::npos) {
+                    return y;
+                }
+            }
+            return -1;
+        };
+        auto stop = [&](int row, std::string_view glyph, int occurrence) {
+            if (row < 0) {
+                return -1;
+            }
+            for (int x = 0; x < settings_grid.width; ++x) {
+                if (settings_grid.cells[size_t(row * settings_grid.width + x)].glyph == glyph && --occurrence == 0) {
+                    return x;
+                }
+            }
+            return -1;
+        };
+        int inline_row = row_with("Effort: ●○○ Low");
+        int high = stop(inline_row, "○", 2);
+        require(high >= 0, "The narrow inline slider displays the high stop without connectors");
+        settings.mouse_input({{high, inline_row}, MouseKind::Click, 0});
+        require(
+            slider_requests.size() == 2 && slider_requests.back()["method"].str() == "settings.set" &&
+                slider_requests.back()["params"]["key"].str() == "handback.effort" &&
+                slider_requests.back()["params"]["value"].str() == "high" && settings.focused() == Focus::List,
+            "A single click on an inline stop immediately writes the option"
+        );
+        settings.render(settings_grid);
+        settings.mouse_input({{high, inline_row}, MouseKind::Click, 0});
+        require(
+            settings.focused() == Focus::Slider && slider_requests.size() == 2,
+            "A second click on the current stop opens the editor without another write"
+        );
+        settings.receive(
+            Json::object({{"id", slider_requests.back()["id"]}, {"result", Json::object({{"revision", "saved"}})}})
+        );
+        settings_grid = Grid(120, 40);
+        settings.render(settings_grid);
+        int popup_title = row_with(" Effort ");
+        require(popup_title >= 0, "The slider popup displays the Effort title");
+        int popup_row = row_with("○─○─● High", popup_title + 1);
+        int low = stop(popup_row, "○", 1);
+        require(low >= 0 && settings.focused() == Focus::Slider, "The popup exposes the low stop");
+        settings.mouse_input({{low + 1, popup_row}, MouseKind::Click, 0});
+        require(
+            slider_requests.size() == 4 && slider_requests.back()["method"].str() == "settings.set" &&
+                slider_requests.back()["params"]["revision"].str() == "saved" &&
+                slider_requests.back()["params"]["value"].str() == "low" && settings.focused() == Focus::Slider,
+            "A click on the connector selects the preceding stop and keeps the popup open"
+        );
+        settings.receive(
+            Json::object({{"id", slider_requests.back()["id"]}, {"error", Json::object({{"message", "Rejected"}})}})
+        );
+        settings.input({Key::Back, {}});
+        auto &sections = std::get<Json::Array>(settings_fixture["sections"].value);
+        auto &effort = std::get<Json::Array>(sections[0]["items"].value).front();
+        effort["value"] = "high";
+        auto &options = std::get<Json::Array>(effort["options"].value);
+        for (int i = 0; i < 6; ++i) {
+            options.push_back(Json::object({{"value", i}, {"label", "Extra"}}));
+        }
+        settings.receive(Json::object({{"id", slider_requests[2]["id"]}, {"result", settings_fixture}}));
+        settings_grid = Grid(45, 20);
+        settings.render(settings_grid);
+        inline_row = row_with("Effort: ‹○●○› High");
+        int next = stop(inline_row, "○", 2);
+        require(next >= 0, "A windowed inline slider shows both clipped ends");
+        settings.mouse_input({{next, inline_row}, MouseKind::Click, 0});
+        require(
+            slider_requests.size() == 5 && slider_requests.back()["params"]["value"] == Json(0),
+            "A windowed track maps the click to the visible option's actual index"
+        );
+
         Grid clipped(20, 10);
         clipped.clip_inner(true);
         clipped.box(0, 0, 20, 10);

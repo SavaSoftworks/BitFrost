@@ -16,6 +16,7 @@ export type EndReason = 'end_turn' | 'interrupted' | 'restarted' | 'stop_timeout
 export type Delivery = 'started' | 'steered' | 'queued' | 'restarted'
 
 export type Decision = 'allow' | 'allow_session' | 'deny'
+export type ApprovalDecision = Decision | 'defer'
 
 export type Question = {
   id: string

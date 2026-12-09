@@ -6,14 +6,14 @@
 
 // bitfrostd commands: see HELP at the bottom. serve and ensure are for the plugin, not people.
 // HTTP API over the Unix socket, with JSON bodies:
-// GET /health: helper health and config errors.
+// GET /health: helper health, config errors and permission settings.
 // GET /status: providers, leases and sessions.
 // POST /shutdown: exit when no agent runs.
 // POST /leases: create a lease for an allowed profile.
 // POST /leases/:id: renew a lease; the reply carries agentsAt, when the /agents list was last built.
 // DELETE /leases/:id: release a lease and stop its agents.
 // GET /agents?refresh=1: discover models as subagent definitions.
-// POST /sessions: start an agent with a valid lease.
+// POST /sessions: start an agent with a valid lease and optional YOLO mode.
 // GET /sessions: list sessions.
 // GET /sessions/:id: session state and event count.
 // DELETE /sessions/:id: stop and release a session.
@@ -23,11 +23,12 @@
 // GET /sessions/:id/summary: activity, tools, usage and inbox.
 // GET /sessions/:id/messages: persisted turns and messages.
 // GET /sessions/:id/messages/:itemId: message with full detail.
-// POST /sessions/:id/auto: switch to auto review.
+// POST /sessions/:id/auto: record auto mode with an optional method.
 // GET /sessions/:id/events?after=N&waitMs=M: wait for new events.
 // GET /sessions/:id/items/:itemId?waitMs=M: wait for an item to finish.
 // GET /sessions/:id/approvals: pending permission requests.
-// POST /sessions/:id/approvals/:approvalId: allow, allow_session or deny.
+// POST /sessions/:id/approvals/:approvalId: allow, allow_session, deny or defer.
+// POST /sessions/:id/deferred/:approvalId: settle a deferred approval.
 // GET /sessions/:id/questions: pending agent questions.
 // POST /sessions/:id/questions/:questionId: answer or defer a question.
 // GET /providers: every app BitFrost knows, whether it's installed and on.
@@ -50,13 +51,14 @@ import { Session } from './session.ts'
 import { buildAgents, describe, nameTable, selectModels, whyNot, type AgentDef, type HarnessModel } from './registry.ts'
 import { CACHE, CONFIG, DATA_DIR, DATA_LOCK, LOCK, LOG, RUN_DIR, SOCKET, VERSION, canonical, configKey, loadConfig, log, loginShellLookup, pathLookup, providerEnv, takeLock, type Config } from './config.ts'
 import { LEASE_TTL_MS, SessionTable } from './leases.ts'
+import type { Decision } from './events.ts'
 import type { Provider, ProviderFactory } from './provider.ts'
 import { PROVIDERS } from './providers/index.ts'
 import { selftest, selftestAll } from './selftest.ts'
 import { update } from './update.ts'
 import { uninstall } from './uninstall.ts'
 import { migrateDatabase } from './migrate.ts'
-import { FEATURES, findFeature } from './features.ts'
+import { AUTO_MODE_METHODS, FEATURES, findFeature } from './features.ts'
 import { setupFeatures } from './settings.ts'
 
 const MAX_WAIT_MS = 30_000
@@ -72,6 +74,7 @@ const DETECT_TTL_MS = 60_000
 const MODELS_WAIT_MS = 1500
 const RECENT_SUBAGENTS = 10
 const STARTED_AT = Date.now()
+const isDecision = (value: unknown): value is Decision => value === 'allow' || value === 'allow_session' || value === 'deny'
 
 class HttpError extends Error {
   status: number
@@ -142,7 +145,7 @@ function serve() {
       lastProblems = problems
     }
     if (!c.error) return (lastGood = c)
-    return { ...(lastGood ?? c), error: c.error, warnings: c.warnings }
+    return { ...(lastGood ?? c), error: c.error, warnings: c.warnings, autoMode: c.autoMode }
   }
 
   const store = new Store(path.join(DATA_DIR, 'bitfrost.db'), log, true)
@@ -322,11 +325,6 @@ function serve() {
       .catch((e) => {
         log(`discovery: ${p.id} failed: ${(e as Error).message}`)
         lastErrors.set(p.id, (e as Error).message)
-        // A refused app loses its models at once instead of keeping the last good list.
-        if ((e as any).blocked) {
-          lastModels.delete(p.id)
-          lastModelsAt.delete(p.id)
-        }
       })
       .finally(() => listing.delete(p.id))
     listing.set(p.id, job)
@@ -461,8 +459,8 @@ function serve() {
     try {
       if (req.method === 'GET' && url.pathname === '/health') {
         const config = readConfig()
-        // A broken config keeps the last good one for leases, but handback is opt-in, so it reads as off.
-        return json(res, 200, { ok: true, pid: process.pid, version: VERSION, store: { degraded: store.degraded, error: store.error }, busy: table.running().length > 0, configError: config.error, handback: config.error ? null : config.handback ?? null, newSettings: config.newSettings ?? [] })
+        // Turn handback off while the config is invalid.
+        return json(res, 200, { ok: true, pid: process.pid, version: VERSION, store: { degraded: store.degraded, error: store.error }, busy: table.running().length > 0, configError: config.error, handback: config.error ? null : config.handback ?? null, autoMode: config.autoMode, newSettings: config.newSettings ?? [] })
       }
       if (req.method === 'GET' && url.pathname === '/status') return json(res, 200, status())
       if (req.method === 'POST' && url.pathname === '/shutdown') {
@@ -608,6 +606,7 @@ function serve() {
           developerInstructions: body.developerInstructions,
           canAskUser: !!body.canAskUser,
           autoReview: !!body.autoReview,
+          yolo: body.yolo === true,
           title: typeof body.title === 'string' ? body.title : undefined,
         })
         log(`session ${id} agent=${def.name} model=${def.model} effort=${effort ?? '-'} cwd=${body.cwd}`)
@@ -666,7 +665,9 @@ function serve() {
       }
       if (req.method === 'POST' && action === 'auto') {
         if (!adapter) return json(res, 404, { error: `${session.info.harness} is not available` })
-        adapter.setAutoMode?.(session)
+        const { method = 'review' } = (await readBody(req)) ?? {}
+        if (typeof method !== 'string' || !AUTO_MODE_METHODS.includes(method)) return json(res, 400, { error: `method must be one of ${AUTO_MODE_METHODS.join(', ')}` })
+        if (method === 'review') adapter.setAutoMode?.(session)
         session.info.parentMode = 'auto'
         session.save()
         log(`session ${session.info.id}: switched to auto mode`)
@@ -696,10 +697,19 @@ function serve() {
         return json(res, 200, { ok: true })
       }
       if (req.method === 'POST' && action === 'approvals' && itemId) {
-        const { decision, reason, by } = await readBody(req)
-        if (!['allow', 'allow_session', 'deny'].includes(decision)) return json(res, 400, { error: 'decision must be allow, allow_session or deny' })
+        const { decision, reason, by } = (await readBody(req)) ?? {}
+        if (decision !== 'defer' && !isDecision(decision)) return json(res, 400, { error: 'decision must be allow, allow_session, deny or defer' })
         if (!adapter.resolveApproval(session, itemId, decision, typeof reason === 'string' ? reason : undefined)) return json(res, 404, { error: 'no such pending request' })
+        // Queued input may intentionally start a new turn before the orchestrator settles the request.
+        if (decision === 'defer') void session.stop(adapter, 'host', { preserveQueue: true }).catch(() => {})
         log(`session ${session.info.id}: approval ${itemId} -> ${decision}${by ? ` (${by})` : ''}`)
+        return json(res, 200, { ok: true })
+      }
+      if (req.method === 'POST' && action === 'deferred' && itemId && !parts[4]) {
+        const { decision } = (await readBody(req)) ?? {}
+        if (!isDecision(decision)) return json(res, 400, { error: 'decision must be allow, allow_session or deny' })
+        if (!adapter.settleDeferred(session, itemId, decision)) return json(res, 404, { error: 'no such deferred request' })
+        log(`session ${session.info.id}: deferred approval ${itemId} -> ${decision}`)
         return json(res, 200, { ok: true })
       }
       return json(res, 404, { error: 'not found' })

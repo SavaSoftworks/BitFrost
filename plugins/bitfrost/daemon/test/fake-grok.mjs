@@ -5,6 +5,7 @@
 // Public License, version 3 only. It comes with no warranty. See LICENSE.
 
 import fs from 'node:fs'
+import http from 'node:http'
 import { createInterface } from 'node:readline'
 
 const scenario = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'))
@@ -17,6 +18,18 @@ const options = structuredClone(scenario.newSession.result?.configOptions ?? [])
 const send = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n')
 const fill = (value, sid, cwd) => JSON.parse(JSON.stringify(value).replaceAll('$SESSION', sid).replaceAll('$CWD', cwd))
 
+function hook(sessionId, call) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ socketPath: process.env.BITFROST_GROK_SOCKET, method: 'POST' }, (res) => {
+      let body = ''
+      res.on('data', (chunk) => { body += chunk })
+      res.on('end', () => resolve(JSON.parse(body)))
+    })
+    req.on('error', reject)
+    req.end(JSON.stringify({ sessionId, hookEventName: 'pre_tool_use', ...call }))
+  })
+}
+
 async function prompt(msg) {
   cancelled.delete(msg.params.sessionId)
   for (const step of scenario.turns[turn++] ?? []) {
@@ -28,6 +41,13 @@ async function prompt(msg) {
         send({ id, method: value.method, params: value.params })
         await answer
       } else send(value)
+    } else if (value.hook) {
+      const reply = await hook(msg.params.sessionId, value.hook)
+      if (cancelled.has(msg.params.sessionId)) return send({ id: msg.id, result: { stopReason: 'cancelled' } })
+      if (reply.decision === 'deny') {
+        send({ method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'tool_call', toolCallId: value.hook.toolUseId, title: value.hook.toolName, status: 'failed' } } })
+        if (value.endOnDeny) return send({ id: msg.id, result: { stopReason: 'end_turn' } })
+      }
     } else if (value.waitCancel) {
       if (!cancelled.has(msg.params.sessionId)) await new Promise((resolve) => cancels.set(msg.params.sessionId, resolve))
       cancels.delete(msg.params.sessionId)

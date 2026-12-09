@@ -64,7 +64,7 @@ It offers all its Grok models without a `models` list. No setup step. BitFrost r
 
 ### Antigravity
 
-Sign Antigravity in with an API key or a business account (an enterprise, Workspace or Google Cloud account). A personal Google account, or any sign-in BitFrost doesn't recognize as an API key or business account, won't work with BitFrost, because Antigravity's terms don't allow using it through another tool while it is signed in to a personal account. Then open the config screen (`bitfrost config`) and turn Antigravity on. Or do the same by hand in `~/.config/bitfrost/config.json`:
+Sign in to Antigravity. Personal Google accounts work, including on the free plan. Then open the config screen (`bitfrost config`) and turn Antigravity on. Or do the same by hand in `~/.config/bitfrost/config.json`:
 
 ```json
 { "providers": { "agy": { "enabled": true } } }
@@ -76,9 +76,7 @@ It offers Gemini models, for example Gemini 3.8 Flash with effort low, medium an
 
 ### Why did my Antigravity models disappear?
 
-BitFrost checks how each Antigravity run signed in, before the first prompt and again before each model request. If that run used a personal Google account, a sign-in BitFrost doesn't recognize, or BitFrost can't tell how it signed in, BitFrost stops it and the task fails with a message saying why. The model listing does the same check, so with a personal sign-in the Antigravity models drop out of Claude's list of subagents and the Models page shows the reason. There is no setting to override this.
-
-Switch Antigravity to an API key or a business account and it works again from the next run. The models come back within about 10 minutes, or right away after a refresh on the BitFrost Models page. Note that an API key set only in a shell rc file may not reach the BitFrost helper if it was started from the desktop app; the key must be in the environment the helper runs in.
+Check that Antigravity is enabled in BitFrost and that the Antigravity CLI is signed in. Refresh the BitFrost Models page to fetch the list again and see any error. If you use an API key, set it in the environment that starts the BitFrost helper. The desktop app may start the helper without loading your shell settings.
 
 ### Custom Claude profiles
 
@@ -100,9 +98,9 @@ Profiles not listed get no subagents.
 
 ### Choosing settings
 
-Use Settings in `bitfrost config` to manage Claude profiles, official handback, history retention and app locations. `bitfrost setup` asks about options you haven't chosen; `bitfrost setup handback` lets you change handback.
+Use Settings in `bitfrost config` to manage Claude profiles, Auto mode, official handback, history retention and app locations. `bitfrost setup` asks about options you haven't chosen; `bitfrost setup handback` lets you change handback.
 
-The installer and `bitfrost update` ask about new options. Updates from the TUI leave them for **Configure new settings** on Home. Use Up/Down or W/S to choose an answer, Left/Right or A/D to revisit steps, and Enter/E to continue. Review your choices and save at the final step; cancelling leaves them unanswered. You can also run `bitfrost setup` later. New optional features remain disabled until configured. Claude mentions unchosen settings once.
+The installer and `bitfrost update` ask about new options. Updates from the TUI leave them for **Configure new settings** on Home. Use Up/Down or W/S to choose an answer, Left/Right or A/D to revisit steps, and Enter/E to continue. Review your choices and save at the final step; cancelling leaves them unanswered. You can also run `bitfrost setup` later. Unanswered settings use their defaults. Claude mentions unchosen settings once.
 
 ### How do I open the config screen?
 
@@ -233,7 +231,15 @@ From the subagent runs BitFrost has recorded. The Models page shows usage for To
 
 ### Who answers a subagent's permission requests?
 
-In normal mode, you decide; no answer means Deny. In auto mode, a safety review decides instead. Grok Build and Antigravity run in approve mode, so BitFrost gates their actions itself: reads and edits inside the task folder don't ask, other commands and actions ask you, and their own subagents and schedules are refused.
+In normal mode, you decide. BitFrost denies unanswered requests. In auto mode, BitFrost uses your Auto mode setting. For Grok Build and Antigravity, BitFrost allows reads and edits inside the task folder and blocks nested agents and schedules. In Review model mode, Antigravity's own tool permission setting decides other actions. If Antigravity refuses an action headless, BitFrost reports the refusal without asking.
+
+### How do I change what Auto mode does?
+
+Run **bitfrost setup auto-mode** (**bitfrostd setup auto-mode** if you invoke the helper directly), or open Auto mode on the TUI Settings page.
+
+- **Review model** uses Claude to review permission requests, defaulting to Sonnet with low reasoning effort. Choose the effort on the Settings page. Codex uses its built-in reviewer and Antigravity uses its own tool permission setting.
+- **YOLO mode** lets supported harnesses run without asking. The other harnesses use the review model.
+- **Ask the orchestrator** pauses the subagent so the Claude session that started it can decide. Claude Code's auto mode checks that decision.
 
 ### What is official handback?
 
